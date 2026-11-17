@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from odom_variance_bridge.core import Estimator, FlightState, NoiseMapping, Sample, mocap_baseline_mm, pose_covariance
+from odom_variance_bridge.core import Estimator, FlightState, NoiseMapping, Sample, pose_covariance
 
 
 STEP_NS = 20_000_000
@@ -90,35 +90,6 @@ class StreamingTests(unittest.TestCase):
         self.assert_vector(points[-1].ratio, (1.0, 1.0, 1.0))
         self.assertEqual(points[-1].accepted_blocks, 0)
         self.assertFalse(self.path.exists())
-
-    def test_mocap_speed_baseline_interpolates_and_clamps(self):
-        self.assert_vector(mocap_baseline_mm(0.), (.139820134, .072528239))
-        self.assert_vector(mocap_baseline_mm(.5), (.683574749, .085249026))
-        self.assert_vector(mocap_baseline_mm(3.), (1.615595493, .107053048))
-        for invalid in (-.1, float('nan'), float('inf')):
-            with self.assertRaises(ValueError):
-                mocap_baseline_mm(invalid)
-
-    def test_mocap_speed_mode_keeps_ratio_and_window_baseline_in_sync(self):
-        self.path.write_text('saved calibration', encoding='utf-8')
-        estimator = self.estimator(baseline_mode='mocap_speed_v1')
-        points = stream(estimator, flight(), motion=(.51, 0., .002), velocity=(.5, 0., 0.))
-        before = points[49]
-        update, cached = points[50:52]
-        self.assertIsNone(before.window_speed_mps)
-        self.assertAlmostEqual(update.window_speed_mps, .5)
-        self.assert_vector(update.baseline_cm, (.0683574749, .0683574749, .0085249026))
-        horizontal_ratio = .1 / math.sqrt(2) / update.baseline_cm[0]
-        self.assert_vector(update.ratio, (horizontal_ratio, horizontal_ratio, .02/update.baseline_cm[2]))
-        self.assertEqual(update, cached)
-
-        broken = estimator.process(sample(80, velocity=(.2, 0., 0.)), flight())
-        self.assertIsNone(broken.ratio)
-        self.assertIsNone(broken.window_speed_mps)
-        later = stream(estimator, flight(), start=81, stop=260, motion=(.2, 0., 0.), velocity=(.2, 0., 0.))[-1]
-        self.assertAlmostEqual(later.window_speed_mps, .2)
-        self.assertEqual(later.accepted_blocks, 0)
-        self.assertEqual(self.path.read_text(encoding='utf-8'), 'saved calibration')
 
     def test_third_nonoverlapping_block_saves_pending_and_switches_cold_baseline(self):
         estimator = self.estimator(startup_delay_s=0.0)

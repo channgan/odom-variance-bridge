@@ -12,7 +12,7 @@ from statistics import median
 from tempfile import NamedTemporaryFile
 
 
-COLD_RMS_CM = (0.12, 0.12, 0.02)
+COLD_RMS_CM = (1.0, 1.0, 1.0)
 MIN_RMS_CM = (0.10, 0.10, 0.02)
 
 

@@ -5,9 +5,15 @@
   <arg name="flight_state" default="/odometry/flight_state" />
   <arg name="reset_in" default="/odometry/reset" />
   <arg name="apply_covariance" default="true" />
+  <arg name="full_scale_ratio" default="3.0" />
   <node pkg="odom_variance_bridge" type="odom_variance_bridge" name="odom_variance_bridge" output="screen">
     <param name="profile" value="$(arg profile)" />
-    <param name="variance_model" value="mocap_mse_v1" />
+    <param name="variance_model" value="learned_ratio" />
+    <param name="min_std_m" value="0.03" />
+    <param name="normal_std_m" value="0.10" />
+    <param name="max_std_m" value="0.20" />
+    <param name="full_scale_ratio" value="$(arg full_scale_ratio)" />
+    <param name="stable_blocks" value="3" />
     <param name="apply_covariance" value="$(arg apply_covariance)" />
     <param name="inflate_only" value="false" />
     <remap from="odom_in" to="$(arg odom_in)" />

@@ -11,7 +11,7 @@ from odom_variance_bridge.core import Estimator, FlightState, NoiseMapping, Samp
 STEP_NS = 20_000_000
 IDENTITY = (0.0, 0.0, 0.0, 1.0)
 ZERO = (0.0, 0.0, 0.0)
-COLD_BASELINE_CM = (0.12, 0.12, 0.02)
+COLD_BASELINE_CM = (1.0, 1.0, 1.0)
 
 
 def flight(identifier="flight-one", *, armed=True, landed=False, stable=True, healthy=True):
@@ -82,12 +82,12 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(result.accepted_blocks, 0)
         self.assertFalse(self.path.exists())
 
-    def test_cold_start_uses_separate_horizontal_and_vertical_anchors(self):
+    def test_cold_start_uses_one_cm_reference(self):
         # Without reported velocity, these slopes produce .12 cm horizontal
         # and .02 cm vertical discrepancies in each .1 s window.
         points = stream(self.estimator(), flight(stable=False), motion=(.012, .012, .002))
         self.assert_vector(points[-1].baseline_cm, COLD_BASELINE_CM)
-        self.assert_vector(points[-1].ratio, (1.0, 1.0, 1.0))
+        self.assert_vector(points[-1].ratio, (.12, .12, .02))
         self.assertEqual(points[-1].accepted_blocks, 0)
         self.assertFalse(self.path.exists())
 
@@ -159,7 +159,7 @@ class StreamingTests(unittest.TestCase):
         self.assertIsNotNone(points[-1].ratio)
         after_gap = stream(estimator, state, start=100, stop=151, motion=(.012, .012, .002))
         self.assertIsNone(after_gap[0].ratio)
-        self.assert_vector(after_gap[-1].ratio, (1.0, 1.0, 1.0))
+        self.assert_vector(after_gap[-1].ratio, (.12, .12, .02))
         self.assertIsNone(estimator.process(sample(50), state).ratio)
 
     def test_bad_sample_does_not_emit_score(self):
@@ -171,6 +171,18 @@ class StreamingTests(unittest.TestCase):
 
 
 class CovarianceTests(unittest.TestCase):
+    def test_current_launch_mapping_and_cold_reference(self):
+        import xml.etree.ElementTree as ET
+        launch = ET.parse(Path(__file__).parents[1] / 'launch/consistency_variance.launch').getroot()
+        params = {p.attrib['name']: p.attrib['value'] for p in launch.find('node').findall('param')}
+        args = {p.attrib['name']: p.attrib.get('default') for p in launch.findall('arg')}
+        self.assertEqual(params['variance_model'], 'learned_ratio')
+        mapping = NoiseMapping(float(params['min_std_m']), float(params['max_std_m']),
+                               float(args['full_scale_ratio']), float(params['normal_std_m']))
+        for actual, expected in zip(mapping.variances((0., 1., 3.)), (.0009, .01, .04)):
+            self.assertAlmostEqual(actual, expected)
+        self.assertEqual(COLD_BASELINE_CM, (1., 1., 1.))
+
     def test_configured_sigma_mapping_squares_and_saturates(self):
         mapping = NoiseMapping(min_std_m=.05, max_std_m=.2, full_scale_ratio=3.)
         low, normal, high = mapping.variances((0., 1., 8.))

@@ -6,10 +6,10 @@ import math
 from pathlib import Path
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=3)
 def _knots(version):
-    if version not in ("v1", "v2"):
-        raise ValueError("table version must be v1 or v2")
+    if version not in ("v1", "v2", "v3"):
+        raise ValueError("table version must be v1, v2 or v3")
     path = Path(__file__).with_name("calibration") / f"mocap_horizontal_{version}.csv"
     with path.open(encoding="utf-8", newline="") as table:
         return tuple(
@@ -18,7 +18,7 @@ def _knots(version):
         )
 
 
-def horizontal_variance_multiplier(horizontal_rms_mm: float, *, version: str = "v2") -> float:
+def horizontal_variance_multiplier(horizontal_rms_mm: float, *, version: str = "v3") -> float:
     """Interpolate the variance multiplier by 1 s horizontal residual RMS in mm."""
     if not math.isfinite(horizontal_rms_mm) or horizontal_rms_mm < 0:
         raise ValueError("horizontal residual RMS must be finite and nonnegative")

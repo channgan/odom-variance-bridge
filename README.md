@@ -71,6 +71,27 @@ ROS 的 Odometry 约定见[消息定义](https://github.com/ros/common_msgs/blob
 
 建议每套飞机、里程计算法和外参组合使用不同的 `~profile`，每个 `~state_path` 只运行一个写入者。候选和正式值存在同一个 JSON 中。默认状态文件在 `~/.local/state/odom_variance_bridge/`。更换传感器、外参或速度来源时更换 profile。新进程只能读到此前已落盘的信息，因此状态提供端应保持架次 ID 和故障历史，尤其在进程意外退出后。
 
+## 动捕水平固定表 v1
+
+[下载 CSV](odom_variance_bridge/calibration/mocap_horizontal_v1.csv)。此表用小飞机的一次动捕飞行制作。前段固定时间和坐标对齐，之后留出的 68 个约 1 秒块按水平残差 RMS 分三组，分别有 23、23、22 块。每组对 FAST-LIO 与动捕的位置差去均值，计算 X、Y 方差的平均值，再按每轴 1 mm 动捕标准差的独立误差假设扣除 `0.000001 m²`。中间组作为倍率参考。
+
+| 水平残差 RMS / mm | 位置误差方差 / m² | 使用倍率 |
+|---:|---:|---:|
+| 3.669 | 0.000121202 | 1.000 |
+| 4.767 | 0.000287487 | 1.000 |
+| 5.947 | 0.000367619 | 1.279 |
+
+输入为实际雷达校正帧间残差的最近 1 秒 RMS。每帧用相邻两次校正后的位置增量减去传播速度的梯形积分，最后速度点取校正前值，按实际窗口时长折算为每 100 ms 的位移残差。水平 RMS 是 X 和 Y 的 RMS 平方平均后开方，以毫米输入。该表直接使用毫米值，所以在线稳定块更新基准时，查表的输入刻度也固定。
+
+```python
+from odom_variance_bridge.mocap_table import horizontal_variance_multiplier
+
+horizontal_variance_m2 = 0.01 * horizontal_variance_multiplier(5.36)
+position_variances_m2 = (horizontal_variance_m2, horizontal_variance_m2, 0.01)
+```
+
+倍率线性插值，低于下端用 1.0，高于最高节点用 1.278731。高于约 5.947 mm 的残差超出这次标定的数据节点，夹值供回放使用。垂直维持正常方差 0.01 m²。当前 ROS 1 节点的时间窗由里程计时间戳生成，固定表通过上述 Python 接口单独调用，由上游提供雷达帧对齐的 RMS。后续重新标定时另存版本。
+
 ## 显式配置方差后再写入
 
 动捕基准用于归一化一致性残差。启用方差写入前，应先用正常 FAST-LIO 日志验证残差系数的量级。节点当前的映射以系数 1 为标准差锚点，冷启动换用动捕基准后，正常 FAST-LIO 的系数也可能显著大于 1。

@@ -1,0 +1,4 @@
+horizontal_rms_mm,block_count,position_error_variance_m2,variance_multiplier
+3.669037,23,0.000121202,1.000000
+4.767058,23,0.000287487,1.000000
+5.946629,22,0.000367619,1.278731

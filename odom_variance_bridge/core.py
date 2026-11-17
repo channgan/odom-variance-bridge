@@ -43,6 +43,9 @@ class Estimate:
     state: str
     accepted_blocks: int
     residual_rms_cm: tuple[float, float, float] | None = None
+    baseline_held: bool = False
+    candidate_rejection: str = ""
+    candidate_rejections: int = 0
 
 
 @dataclass(frozen=True)
@@ -123,7 +126,9 @@ class Estimator:
     """Keep one independent instance per input stream and flight-state feed."""
 
     def __init__(self, profile, state_path, *, target_s=.1, max_gap_s=.10, history_s=1.,
-                 block_s=1., stable_blocks=5, training_s=45., startup_delay_s=2., learn_baseline=True):
+                 block_s=1., stable_blocks=5, training_s=45., startup_delay_s=2., learn_baseline=True,
+                 candidate_max_relative_mad=.35, candidate_max_rise_ratio=1.5,
+                 candidate_max_rms_cm=2.):
         if type(learn_baseline) is not bool:
             raise ValueError("learn_baseline must be a boolean")
         durations = (target_s, max_gap_s, history_s, block_s, training_s)
@@ -134,12 +139,21 @@ class Estimator:
                 or history_s < target_s or block_s < target_s
                 or startup_delay_s + block_s * stable_blocks > training_s):
             raise ValueError("invalid profile or window and calibration parameters")
+        quality = (candidate_max_relative_mad, candidate_max_rise_ratio, candidate_max_rms_cm)
+        if (not all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and math.isfinite(value) for value in quality)
+                or candidate_max_relative_mad < 0 or candidate_max_rise_ratio < 1
+                or candidate_max_rms_cm < max(MIN_RMS_CM)):
+            raise ValueError("invalid candidate quality thresholds")
         self._profile = profile
         self._learn_baseline = learn_baseline
         self._path = Path(state_path).expanduser()
         (self._target, self._max_gap, self._history, self._block_length,
          self._training, self._startup_delay) = [round(x*1e9) for x in (*durations, startup_delay_s)]
         self._block_count = stable_blocks
+        self._candidate_max_relative_mad = candidate_max_relative_mad
+        self._candidate_max_rise_ratio = candidate_max_rise_ratio
+        self._candidate_max_rms_cm = candidate_max_rms_cm
         self._frames = None
         self._storage = {}
         self._bound = False
@@ -148,9 +162,12 @@ class Estimator:
         self._airborne_at = None
         self._baseline = COLD_RMS_CM
         self._baseline_source = "default"
+        self._baseline_held = False
         self._bad_flight = False
         self._closed = False
         self._candidate_done = False
+        self._candidate_rejection = ""
+        self._candidate_rejections = 0
         self._blocks = []
         self._reset_windows()
 
@@ -164,9 +181,15 @@ class Estimator:
         self._last_rms = None
 
     def _binding(self):
-        return dict(version=1, profile=self._profile, frames=list(self._frames),
+        # Older files did not require quality checks; never reuse those baselines
+        # (or baselines learned with different quality limits) implicitly.
+        return dict(version=2, profile=self._profile, frames=list(self._frames),
                     parameters=[self._target, self._max_gap, self._history, self._block_length,
-                                self._training, self._startup_delay, self._block_count])
+                                self._training, self._startup_delay, self._block_count],
+                    candidate_quality=dict(version=1,
+                        max_relative_mad=self._candidate_max_relative_mad,
+                        max_rise_ratio=self._candidate_max_rise_ratio,
+                        max_rms_cm=self._candidate_max_rms_cm))
 
     def _load_file(self):
         try:
@@ -209,6 +232,7 @@ class Estimator:
         self._storage = storage
 
     def _select_baseline(self):
+        self._baseline_held = False
         prior = self._storage.get("confirmed")
         pending = self._storage.get("pending")
         ours = pending is not None and pending["flight_id"] == self._flight_id
@@ -227,16 +251,20 @@ class Estimator:
             self._closed = True
 
     def _retract(self):
+        # Invalidating persistence must not change the active denominator and
+        # make an ongoing fault appear more consistent. Keep it for this flight.
+        self._baseline_held = True
+        self._baseline_source = "held"
         pending = self._storage.get("pending")
         if self._bound and pending is not None and pending["flight_id"] == self._flight_id:
             updated = {key: value for key, value in self._storage.items() if key != "pending"}
             self._save(updated)
-            self._select_baseline()
 
     def reset(self):
         """Call on a source reset, including an unannounced-in-Odometry relocalization."""
         self._reset_windows()
         self._blocks.clear()
+        self._candidate_rejection = ""
         if self._flight is not None and self._flight.armed:
             self._bad_flight = True
             self._retract()
@@ -259,11 +287,13 @@ class Estimator:
             self._flight_id = flight.flight_id
             self._airborne_at = None
             self._bad_flight = self._closed = self._candidate_done = False
+            self._baseline_held = False
+            self._candidate_rejection = ""
+            self._candidate_rejections = 0
             self._blocks.clear()
             self._reset_windows()
-            if self._bound:
-                self._select_baseline()
-        if not flight.healthy:
+            self._select_baseline()
+        if not flight.healthy or (not flight.armed and not flight.landed):
             self._bad_flight = True
             self._retract()
         if not flight.stable or not flight.armed or flight.landed or self._bad_flight:
@@ -300,38 +330,64 @@ class Estimator:
         self._block.clear()
         if len(self._blocks) < self._block_count:
             return
-        block_rms = zip(*self._blocks)
-        measured = tuple(max(floor, median(axis)) for floor, axis in zip(MIN_RMS_CM, block_rms))
+        # Evaluate raw blocks before floors and historical smoothing can conceal
+        # dispersion, an upward trend, or a large absolute discrepancy.
+        for axis, direction in ((0, "horizontal"), (2, "vertical")):
+            values = [block[axis] for block in self._blocks]
+            center = median(values)
+            relative_mad = median(abs(value-center) for value in values) / max(center, MIN_RMS_CM[axis])
+            rise = median(values[-2:]) / max(median(values[:2]), MIN_RMS_CM[axis])
+            if center > self._candidate_max_rms_cm:
+                self._reject_candidate("absolute_" + direction)
+                return
+            if relative_mad > self._candidate_max_relative_mad:
+                self._reject_candidate("dispersion_" + direction)
+                return
+            if rise > self._candidate_max_rise_ratio:
+                self._reject_candidate("rise_" + direction)
+                return
+        measured = tuple(max(floor, median(axis)) for floor, axis in zip(MIN_RMS_CM, zip(*self._blocks)))
         prior = self._storage.get("confirmed")
         if prior is not None:
             old = prior["rms_cm"]
             if any(not .5 <= a/b <= 2 for a,b in zip(measured,old)):
-                self._candidate_done = True
+                self._reject_candidate("prior_ratio")
                 return
             measured = tuple(.8*b + .2*a for a,b in zip(measured,old))
         self._save(dict(self._storage, pending=dict(flight_id=self._flight_id,
                                                     rms_cm=list(measured))))
         self._candidate_done = True
+        self._candidate_rejection = ""
         if self._baseline_source == "default":
             self._baseline = measured
             self._baseline_source = "pending"
 
+    def _reject_candidate(self, reason):
+        self._candidate_rejection = reason
+        self._candidate_rejections += 1
+        # Retry with the newest N complete stable blocks, within the original
+        # training deadline. A rejected first attempt does not end calibration.
+        self._blocks.pop(0)
+
     def _result(self, state, ratio=None):
         accepted = self._block_count if self._candidate_done and not self._blocks else len(self._blocks)
         return Estimate(ratio, self._baseline, self._baseline_source, state, accepted,
-                        self._last_rms if ratio is not None else None)
+                        self._last_rms if ratio is not None else None,
+                        self._baseline_held, self._candidate_rejection, self._candidate_rejections)
 
     def process(self, sample, flight):
         self.update_flight(flight)
         try:
             velocity = _world_velocity(sample)
         except (ValueError, TypeError, OverflowError):
-            self._reset_windows()
+            self.reset()
             return self._result("invalid_sample")
         frames = (sample.frame_id, sample.child_frame_id)
+        discontinuity = None
         if frames != self._frames:
             if self._frames is not None:
                 self.reset()
+                discontinuity = "frame_changed"
             old_frames = self._frames
             self._frames = frames
             if self._learn_baseline:
@@ -341,18 +397,30 @@ class Estimator:
                     self._frames = old_frames
                     raise
                 self._bound = True
-                self._select_baseline()
+                if self._baseline_held:
+                    # A process may start with an already-unhealthy flight
+                    # before its first sample binds/loads the state file. First
+                    # restore its denominator, then invalidate persistence.
+                    # Later frame changes must retain the in-memory reference.
+                    if old_frames is None:
+                        self._select_baseline()
+                    self._retract()
+                else:
+                    self._select_baseline()
         if self._flight is not None and self._flight.armed and not self._flight.landed and self._airborne_at is None:
             self._airborne_at = sample.time_ns
         if self._previous is not None:
             previous, old_velocity = self._previous
             gap = sample.time_ns-previous.time_ns
             if not gap:
+                self.reset()
                 return self._result("duplicate_time")
             if gap < 0:
                 self.reset()
+                discontinuity = "time_reversal"
             elif gap > self._max_gap:
-                self._reset_windows()
+                self.reset()
+                discontinuity = "sample_gap"
             else:
                 for i in range(3):
                     self._integral[i] += .5 * (velocity[i]+old_velocity[i]) * (gap/1e9)
@@ -360,20 +428,20 @@ class Estimator:
         if self._anchor is None:
             self._anchor = sample
             self._window_stable = self._stable(sample.time_ns)
-            return self._result("warming")
+            return self._result(discontinuity or "warming")
         elapsed = sample.time_ns-self._anchor.time_ns
         self._window_stable &= self._stable(sample.time_ns)
         if elapsed < self._target:
             return self._result("valid" if self._last_ratio is not None else "warming", self._last_ratio)
         if elapsed > 1.5*self._target:
-            self._reset_windows()
+            self.reset()
             self._previous, self._anchor = (sample,velocity), sample
-            return self._result("gap")
+            return self._result("sample_gap")
         # Scale the displacement discrepancy to cm per 100 ms using actual time.
         residual = tuple((sample.position[i]-self._anchor.position[i]-self._integral[i]) * 1e10/elapsed
                          for i in range(3))
         if not all(math.isfinite(value) and abs(value) <= 1e100 for value in residual):
-            self._reset_windows()
+            self.reset()
             return self._result("invalid_sample")
         window = (self._anchor.time_ns,sample.time_ns,residual)
         self._windows.append(window)

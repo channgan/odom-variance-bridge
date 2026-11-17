@@ -14,6 +14,16 @@
     <param name="max_std_m" value="0.20" />
     <param name="full_scale_ratio" value="$(arg full_scale_ratio)" />
     <param name="stable_blocks" value="5" />
+    <param name="candidate_max_relative_mad" value="0.35" />
+    <param name="candidate_max_rise_ratio" value="1.5" />
+    <param name="candidate_max_rms_cm" value="2.0" />
+    <param name="warning_ratio" value="2.0" />
+    <param name="critical_ratio" value="3.0" />
+    <param name="warn_hold_s" value="0.3" />
+    <param name="critical_hold_s" value="0.2" />
+    <param name="recover_hold_s" value="2.0" />
+    <param name="warning_std_m" value="0.10" />
+    <param name="critical_std_m" value="0.20" />
     <param name="apply_covariance" value="$(arg apply_covariance)" />
     <param name="inflate_only" value="false" />
     <remap from="odom_in" to="$(arg odom_in)" />

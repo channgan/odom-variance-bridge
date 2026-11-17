@@ -15,6 +15,7 @@ from std_msgs.msg import Empty, String
 
 from .core import Estimator, FlightState, NoiseMapping, Sample, pose_covariance
 from .consistency_table import variances_from_rms_cm
+from .quality import QualityMonitor, guarded_variances
 
 
 _FLIGHT_FIELDS = ("armed", "landed", "stable", "healthy")
@@ -62,6 +63,12 @@ class OdometryVarianceBridge:
             min_std_m=-1., max_std_m=-1., full_scale_ratio=-1., normal_std_m=.1,
             target_s=.1, max_gap_s=.1, history_s=1., block_s=1., stable_blocks=5,
             training_s=45., startup_delay_s=2.,
+            candidate_max_relative_mad=.35, candidate_max_rise_ratio=1.5,
+            candidate_max_rms_cm=2.,
+            warning_ratio=2., critical_ratio=3., warning_abs_cm=2., critical_abs_cm=3.,
+            warn_hold_s=.3, critical_hold_s=.2, recover_ratio=1.5,
+            recover_abs_cm=1.5, recover_hold_s=2., max_update_gap_s=.2,
+            warning_std_m=.10, critical_std_m=.20,
             variance_model="learned_ratio",
         )
 
@@ -99,10 +106,24 @@ class OdometryVarianceBridge:
             self.mapping = NoiseMapping(normal_std_m=get("normal_std_m"), **mapping_params)
 
         estimator_params = ("target_s", "max_gap_s", "history_s", "block_s", "stable_blocks",
-                            "training_s", "startup_delay_s")
+                            "training_s", "startup_delay_s", "candidate_max_relative_mad",
+                            "candidate_max_rise_ratio", "candidate_max_rms_cm")
         self.estimator = Estimator(profile, self.state_path,
                                    learn_baseline=self.variance_model == "learned_ratio",
                                    **{p: get(p) for p in estimator_params})
+        quality_params = ("warning_ratio", "critical_ratio", "warning_abs_cm", "critical_abs_cm",
+                          "warn_hold_s", "critical_hold_s", "recover_ratio", "recover_abs_cm",
+                          "recover_hold_s", "max_update_gap_s")
+        self.quality = QualityMonitor(**{p: get(p) for p in quality_params})
+        self.warning_std_m, self.critical_std_m = get("warning_std_m"), get("critical_std_m")
+        if (not all(math.isfinite(x) for x in (self.warning_std_m, self.critical_std_m))
+                or not 0 < self.warning_std_m <= self.critical_std_m):
+            raise ValueError("require 0 < warning_std_m <= critical_std_m")
+        self.quality_decision = None
+        self.quality_flight_id = None
+        self.odom_seen = None
+        self.odom_stale = False
+        self.odom_timeout_s = get("max_update_gap_s")
         self.flight = None
         self.flight_seen = -math.inf
         self.last_diagnostic = -math.inf
@@ -134,6 +155,7 @@ class OdometryVarianceBridge:
         except (ValueError, TypeError) as exc:
             self.flight = None
             self.flight_seen = -math.inf
+            self._update_quality(fault=True)
             try:
                 self.estimator.update_flight(None)
             except (OSError, ValueError) as failure:
@@ -145,19 +167,28 @@ class OdometryVarianceBridge:
         try:
             self.estimator.update_flight(state)
         except (OSError, ValueError) as exc:
-            # Retain pass-through output if on-disk baseline handling fails.
             self.flight = None
             self.flight_seen = -math.inf
+            self._update_quality(fault=True)
             self._diagnostic("flight_state_rejected", detail=str(exc))
             return
         self.flight = state
         self.flight_seen = now
+        if self.quality_flight_id != state.flight_id:
+            self.quality.reset()
+            self.quality_decision = None
+            self.quality_flight_id = state.flight_id
+            self.odom_seen = None
+            self.odom_stale = False
+        if not state.healthy or state.landed or not state.armed:
+            self._update_quality(fault=not state.healthy)
 
     def _on_reset(self, _msg: Empty):
         with self.lock:
             self._reset_estimator()
 
     def _reset_estimator(self):
+        self._update_quality(fault=True)
         try:
             self.estimator.reset()
         except (OSError, ValueError) as exc:
@@ -169,10 +200,17 @@ class OdometryVarianceBridge:
     def _watchdog(self, _event):
         with self.lock:
             self._expire_flight()
+            if self.odom_seen is not None and time.monotonic() - self.odom_seen > self.odom_timeout_s:
+                if not self.odom_stale:
+                    self.odom_stale = True
+                    self._reset_estimator()
+                self._update_quality(fault=True)
+                self._diagnostic("odometry_stale")
 
     def _expire_flight(self):
         if self.flight is not None and time.monotonic() - self.flight_seen > self.timeout_s:
             self.flight = None
+            self._update_quality(fault=True)
             try:
                 self.estimator.update_flight(None)
             except (OSError, ValueError) as exc:
@@ -184,14 +222,34 @@ class OdometryVarianceBridge:
         with self.lock:
             self._estimate_odom(msg)
 
+    def _update_quality(self, estimate=None, *, fault=False):
+        flight = self.flight
+        airborne_disarm = flight is not None and not flight.landed and not flight.armed
+        self.quality_decision = self.quality.update(
+            time.monotonic(),
+            None if estimate is None else estimate.ratio,
+            None if estimate is None else estimate.residual_rms_cm,
+            airborne=None if flight is None else not flight.landed,
+            healthy=flight is not None and flight.healthy and not airborne_disarm,
+            fault=fault or airborne_disarm)
+        return self.quality_decision
+
     def _estimate_odom(self, msg: Odometry):
         self._expire_flight()
+        # A reception gap can begin and end between watchdog ticks. It still
+        # invalidates calibration even if buffered measurement stamps connect.
+        if (self.odom_seen is not None and not self.odom_stale
+                and time.monotonic() - self.odom_seen > self.odom_timeout_s):
+            self._reset_estimator()
         flight = self.flight
         estimate = None
         suggested = None
+        target = None
         applied = False
         detail = ""
         state = "estimator_error"
+        self.odom_seen = time.monotonic()
+        self.odom_stale = False
         try:
             estimate = self.estimator.process(_sample(msg), flight)
             state = estimate.state
@@ -199,24 +257,44 @@ class OdometryVarianceBridge:
                 suggested = variances_from_rms_cm(estimate.residual_rms_cm)
             elif estimate.ratio is not None and self.mapping is not None:
                 suggested = self.mapping.variances(estimate.ratio)
-            if suggested is not None:
+            quality = self._update_quality(estimate, fault=state in {
+                "invalid_sample", "duplicate_time", "sample_gap", "time_reversal", "frame_changed"})
+            target = guarded_variances(suggested, quality,
+                                       warning_std_m=self.warning_std_m,
+                                       critical_std_m=self.critical_std_m)
+            if target is not None:
                 airborne_healthy = (flight is not None and flight.armed and
                                     not flight.landed and flight.healthy)
-                if self.apply_covariance and airborne_healthy:
-                    adjusted = pose_covariance(msg.pose.covariance, suggested,
-                                               inflate_only=self.inflate_only)
+                guarded = quality.warning or quality.critical
+                if self.apply_covariance and (airborne_healthy or guarded):
+                    adjusted = pose_covariance(msg.pose.covariance, target,
+                                               inflate_only=self.inflate_only or guarded)
                     msg.pose.covariance = list(adjusted)
                     applied = True
         except (OSError, ValueError) as exc:
             state = "covariance_bypassed" if estimate is not None else "estimator_error"
             detail = str(exc)
+            self._update_quality(fault=True)
+            # Mapping/storage failure still permits a conservative floor when
+            # the incoming covariance is valid. Never synthesize a new pose.
+            target = guarded_variances(None, self.quality_decision,
+                                       warning_std_m=self.warning_std_m,
+                                       critical_std_m=self.critical_std_m)
+            if self.apply_covariance and target is not None:
+                try:
+                    msg.pose.covariance = list(pose_covariance(msg.pose.covariance, target))
+                    applied = True
+                except ValueError:
+                    pass
 
         self.odom_pub.publish(msg)
-        self._diagnostic(state, estimate, suggested, applied, detail)
+        self._diagnostic(state, estimate, suggested, applied, detail, target)
 
-    def _diagnostic(self, state, estimate=None, suggested=None, applied=False, detail=""):
+    def _diagnostic(self, state, estimate=None, suggested=None, applied=False, detail="", target=None):
         now = time.monotonic()
-        summary = (state, applied, detail)
+        quality = self.quality_decision
+        level = "warming" if quality is None else quality.level
+        summary = (state, applied, detail, level)
         if summary == self.last_summary and now - self.last_diagnostic < _DIAGNOSTIC_INTERVAL_S:
             return
         self.last_summary = summary
@@ -226,17 +304,28 @@ class OdometryVarianceBridge:
         status = DiagnosticStatus()
         status.name = rospy.get_name() + "/consistency"
         status.hardware_id = self.profile
-        status.level = DiagnosticStatus.OK if ratio is not None and not detail else DiagnosticStatus.WARN
-        status.message = state
+        status.level = (DiagnosticStatus.ERROR if level in ("error", "degraded") or detail
+                        else DiagnosticStatus.OK if level == "ok" else DiagnosticStatus.WARN)
+        status.message = level + ": " + state
         values = {
             "variance_model": self.variance_model,
             "residual_rms_cm_xyz": None if estimate is None else estimate.residual_rms_cm,
             "ratio_xyz": ratio,
             "baseline_rms_cm_xyz": baseline,
             "baseline_source": None if estimate is None else estimate.baseline_source,
+            "baseline_held": None if estimate is None else estimate.baseline_held,
+            "candidate_rejection": None if estimate is None else estimate.candidate_rejection,
+            "candidate_rejections": None if estimate is None else estimate.candidate_rejections,
             "accepted_blocks": None if estimate is None else estimate.accepted_blocks,
             "suggested_position_variance_m2_xyz": suggested,
             "suggested_position_std_cm_xyz": None if suggested is None else [100*math.sqrt(v) for v in suggested],
+            "guarded_position_variance_m2_xyz": target,
+            "guarded_position_std_cm_xyz": None if target is None else [100*math.sqrt(v) for v in target],
+            "quality_level": level,
+            "quality_reason": None if quality is None else quality.reason,
+            "quality_warning": False if quality is None else quality.warning,
+            "quality_critical": False if quality is None else quality.critical,
+            "quality_degraded": False if quality is None else quality.degraded,
             "covariance_applied": applied,
             "flight_state_fresh": self.flight is not None,
             "detail": detail,

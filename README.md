@@ -2,11 +2,9 @@
 
 把外部里程计同一消息里的位置增量和速度积分做比较，输出短时一致性系数。可选地把系数转换为位置观测方差，再将 `nav_msgs/Odometry` 转发给现有飞控桥接。面向 ROS 1 Noetic / Python 3.8+。
 
-## v0.3.1 当前配置：正常 10 cm，下限 1 cm，上限 20 cm
+## v0.4.0 当前配置：5 块学习 + 持续预警
 
-`consistency_variance.launch` 现在启用 `learned_ratio`。最近完整 1 秒的一致性残差 RMS 除以基准得到系数 k；没有有效历史值时各轴基准为 1 cm。正常 k=1 对应 10 cm 标准差。保留五个稳定块学习、候选落盘及健康落地后确认机制；候选不成功时继续使用已有基准。已有兼容历史基准会继续读取。旧三块配置的状态文件与五块配置不兼容，会从 1 cm 重新标定；收集不足五块时不保存或切换候选。
-
-当前预设对标准差分段线性映射，再平方得到位置方差：
+正常标准差仍为 **10 cm**，下限 **1 cm**，上限 **20 cm**。`consistency_variance.launch` 使用 `learned_ratio`；无有效历史时三轴残差基准均为 1 cm。最近完整 1 秒的残差 RMS 除以基准得到 k，按下表映射标准差，再平方得到 m²。
 
 | 系数 k | 标准差 | 方差 m² |
 |---:|---:|---:|
@@ -16,11 +14,36 @@
 | 2 | 15 cm | 0.0225 |
 | ≥3 | 20 cm | 0.04 |
 
-默认沿用历史映射的 3 倍残差封顶设置，可通过启动参数 `full_scale_ratio` 调整。0≤k≤1 时 sigma=0.01+0.09k；1<k<3 时 sigma=0.10+0.05(k-1)，单位 m。基准学习下限沿用原设置，与输出标准差下限是不同量。
+0≤k≤1 时 sigma=0.01+0.09k；1<k<3 时 sigma=0.10+0.05(k-1)，单位 m。该映射是经验降权规则，不能解释成已标定的真实定位误差方差。
 
-飞控导入 [1 cm 参数文件](config/px4_ev_position_1cm.params)：`EKF2_EV_NOISE_MD=0`、`EKF2_EVP_NOISE=0.01`。本次只准备文件，没有写入实体飞控。启动命令和飞行状态接口沿用下文。预热、无效数据或不健康状态仍转发原协方差，1–20 cm 范围适用于有效窗口生成的目标值。
+### 本版三个改动
 
-以下 v0.2 动捕插值表和旧回放保留供对照，当前启动预设不再使用它们。
+1. **异常时保持当前分母。** 故障、里程计复位、时间倒退/重复、无效采样、采样间隔超过 100 ms 或空中心跳丢失，会取消本架次标定资格并撤回本架次未确认候选。本架次内存中的基准保持不变，诊断为 `baseline_source=held`，避免退回 1 cm 导致标准差反而降低。新架次重新选取可用历史/默认值；保持值不作为新的健康基准写回。
+2. **五块先验收再学习。** 起飞后跳过 2 秒，在 45 秒内收集 5 个不重叠的 1 秒稳定块。水平/垂直分别检查：MAD/中位数≤0.35，后两块中位数/前两块中位数≤1.5，五块中位数≤2 cm。分母有原来的残差下限保护。拒绝后丢弃最旧块，继续滚动尝试；诊断输出原因与累计次数。通过后仍用块 RMS 中位数，水平基准最小 0.10 cm、垂直最小 0.02 cm；已有正式值还需通过 0.5–2 倍范围检查，再按 80% 旧值 + 20% 测量值更新候选。
+3. **预警与标定分开。** 任一轴 k≥2 或绝对残差≥2 cm 持续 0.3 秒进入 warning；k≥3 或绝对残差≥3 cm 持续 0.2 秒进入 error。硬故障、无效数据、已知空中状态丢失立即 degraded。健康、完整 RMS、各轴 k<1.5 且残差<1.5 cm 连续 2 秒才恢复。超过 0.2 秒的接收间隔不计作连续时间；RMS 缺失不会自动清警。以上时间是在 1 秒 RMS 已可用后的持续时间，另有 RMS 平滑延迟。
+
+这些门槛是首版可配置工程值，尚未通过实飞确定误报率。MAD 使用原始绝对离差中位数，不乘 1.4826；绝对残差是归一到每 100 ms 的位移一致性残差。
+
+### 输出与接入
+
+warning 时三轴目标标准差至少 **10 cm**；error/degraded 时至少 **20 cm**。警报期间强制只增大输入协方差，输入已有更大的不确定度时保留；因此实际输出可以高于 20 cm。初次启动尚无完整 RMS、未知是否在空中时保留原协方差；已知在空中后的故障/重新预热期间使用保护下限。健康地面不写方差。无里程计消息时只更新诊断，不伪造位置消息。无效协方差矩阵无法安全修改时原样转发并报告 ERROR。
+
+`~diagnostics` 输出 `quality_level/reason`、`baseline_held`、`candidate_rejection`、`candidate_rejections`、原始建议标准差及保护后的目标标准差。`suggested_*` 为映射值，`guarded_*` 为加入下限后的目标；实际消息还可能保留更大的原协方差。ERROR 只是 ROS 诊断，20 cm 只是降权，不会自动让 PX4 拒绝该观测或切换模式。
+
+基准状态绑定升级，旧版未经过五块质量检查的 JSON 不自动沿用，本次升级需要重新学习。通过检查的候选仍可落盘热启动，健康落地上锁后转正。异常保持值只在本进程内存中保留；进程重启后需上游继续提供同一架次和故障历史。
+
+主要新增 ROS 参数：`candidate_max_relative_mad=0.35`、`candidate_max_rise_ratio=1.5`、`candidate_max_rms_cm=2.0`、`warning_ratio=2.0`、`critical_ratio=3.0`、`warning_abs_cm=2.0`、`critical_abs_cm=3.0`、`warn_hold_s=0.3`、`critical_hold_s=0.2`、`recover_ratio=1.5`、`recover_abs_cm=1.5`、`recover_hold_s=2.0`、`max_update_gap_s=0.2`、`warning_std_m=0.10`、`critical_std_m=0.20`。
+
+```bash
+roslaunch odom_variance_bridge consistency_variance.launch \
+  profile:=fastlio-airframe01 \
+  odom_in:=/fastlio/propagated_odom \
+  odom_out:=/odometry/with_variance
+```
+
+需要按下文接口接入 `flight_state` 心跳和 `reset_in` 复位通知，输出仍交给现有 MAVROS/飞控桥接。`apply_covariance:=false` 可只看计算与诊断。飞控参数文件为 [1 cm 参数文件](config/px4_ev_position_1cm.params)，仅准备文件，未写入实体飞控。
+
+通用 ROS 节点仍按 Odometry 时间戳切约 100 ms 窗口，尚未识别真实雷达帧边界。以下动捕表和旧回放是历史对照，当前启动预设不使用这些表；与当前行为冲突时以本节及代码为准。
 
 ## 历史 v0.2 的 2–20 cm 绝对 MSE 配置
 
@@ -104,7 +127,7 @@ rosrun odom_variance_bridge odom_variance_bridge \
 | 输出 | `odom_out` | `nav_msgs/Odometry` | 保留原来的时间戳、姿态、位置与速度。显式启用映射后，更新 pose covariance 的位置部分。 |
 | 输入 | `flight_state` | `std_msgs/String` | 由上位机现有状态模块发送下面的 JSON。建议 5–10 Hz，默认 1.5 s 过期。 |
 | 输入 | `reset_in` | `std_msgs/Empty` | 里程计复位、重定位、局部参考系原点重置时发布。 |
-| 输出 | `~diagnostics` | `diagnostic_msgs/DiagnosticArray` | 检查 X/Y/Z 系数、当前基准、3 块标定进度和转发状态。 |
+| 输出 | `~diagnostics` | `diagnostic_msgs/DiagnosticArray` | 检查 X/Y/Z 系数、当前基准、5 块标定进度和转发状态。 |
 
 ROS 的 Odometry 约定见[消息定义](https://github.com/ros/common_msgs/blob/noetic-devel/nav_msgs/msg/Odometry.msg)。接 FAST-LIO 时，用实际带线速度的传播话题。原版 FAST-LIO 的 odometry 发布函数只填了位置、姿态和 pose covariance，未填 twist。[原版 FAST-LIO 发布代码](https://github.com/hku-mars/FAST_LIO/blob/main/src/laserMapping.cpp#L545-L574) 零速度也可能是真实悬停，因此本节点无法自动判断全零 twist 是否漏填。
 
@@ -124,9 +147,9 @@ ROS 的 Odometry 约定见[消息定义](https://github.com/ros/common_msgs/blob
 
 1. 用梯形积分把速度累加到目标约 100 ms，取位置增量减去积分位移。按实际窗口时长折算成每 100 ms 的等效位移残差，单位 cm。
 2. 用最近完整 1 秒残差的时间加权 RMS 除以基准。没有历史基准时，**X/Y/Z 均用 1 cm 残差**。
-3. 首次空中运行跳过 2 秒，在启动期 45 秒内收集 **5 个不重叠的 1 秒稳定块**。取各块 RMS 的中位数作候选。X/Y 共用水平合成基准，Z 单独标定。候选的水平下限为 0.10 cm，垂直下限为 0.02 cm。第五块完成立即原子写入候选。
+3. 首次空中运行跳过 2 秒，在启动期 45 秒内收集 **5 个不重叠的 1 秒稳定块**。取各块 RMS 的中位数作候选。X/Y 共用水平合成基准，Z 单独标定。候选的水平下限为 0.10 cm，垂直下限为 0.02 cm。第五块完成并通过质量检查后立即原子写入候选。
 4. 首次使用默认基准的架次可立即切换到新候选。有旧基准的架次在正常运行期间保持启动值。同架次重启优先恢复候选；跨架次优先用正式基准，只有还没有正式基准时才允许用匹配配置的未确认候选。
-5. 正常落地上锁后确认候选。已有正式基准时，更新用 80% 旧值和 20% 候选测量值，候选与旧基准相差超过 0.5–2 倍时不自动吸收。故障、时间倒退、显式复位和空中心跳过期都会阻止本架次候选转正。断流后重新积累 RMS。
+5. 正常落地上锁后确认候选。已有正式基准时，更新用 80% 旧值和 20% 候选测量值，候选与旧基准相差超过 0.5–2 倍时不自动吸收。故障、时间倒退、显式复位和空中心跳过期都会阻止本架次候选转正。断流会取消本架次学习并保持当前基准，重新积累 RMS；输出按本版质量保护处理。
 
 建议每套飞机、里程计算法和外参组合使用不同的 `~profile`，每个 `~state_path` 只运行一个写入者。候选和正式值存在同一个 JSON 中。默认状态文件在 `~/.local/state/odom_variance_bridge/`。更换传感器、外参或速度来源时更换 profile。新进程只能读到此前已落盘的信息，因此状态提供端应保持架次 ID 和故障历史，尤其在进程意外退出后。
 
@@ -193,7 +216,7 @@ assert variances == (0.04, 0.04, 0.04)  # 三轴标准差都是 20 cm，已封�
 | `~max_std_m` | m | 达到上限系数时的位置标准差 |
 | `~full_scale_ratio` | 无量纲 | 触及上限的残差系数，须大于 1 |
 | `~normal_std_m` | m | 系数 1 的位置标准差，默认 0.10 |
-| `~apply_covariance` | bool | 默认为 false。仅在有有效系数及新鲜、健康的空中状态时应用配置 |
+| `~apply_covariance` | bool | 默认为 false。正常时在有效系数及新鲜、健康的空中状态下应用；已知空中故障时应用保护下限 |
 | `~inflate_only` | bool | 默认为 true，只把原位置方差往上调；设为 false 才允许降低 |
 
 两段线性插值得到标准差，再平方得到方差。对已有协方差矩阵，默认只增加位置对角元素。显式允许降低时，对关联元素做一致的缩放。速度和姿态方差的对角值保持原样。PX4 是否采纳消息方差还取决于 `EKF2_EV_NOISE_MD`，以及 `EKF2_EVP_NOISE` 的下限。[PX4 参数参考](https://docs.px4.io/v1.17/en/advanced_config/parameter_reference#EKF2_EV_NOISE_MD)

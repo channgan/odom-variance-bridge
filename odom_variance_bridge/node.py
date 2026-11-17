@@ -14,6 +14,7 @@ import rospy
 from std_msgs.msg import Empty, String
 
 from .core import Estimator, FlightState, NoiseMapping, Sample, pose_covariance
+from .consistency_table import variances_from_rms_cm
 
 
 _FLIGHT_FIELDS = ("armed", "landed", "stable", "healthy")
@@ -61,6 +62,7 @@ class OdometryVarianceBridge:
             min_std_m=-1., max_std_m=-1., full_scale_ratio=-1., normal_std_m=.1,
             target_s=.1, max_gap_s=.1, history_s=1., block_s=1., stable_blocks=3,
             training_s=45., startup_delay_s=2.,
+            variance_model="learned_ratio",
         )
 
         def get(name):
@@ -83,17 +85,24 @@ class OdometryVarianceBridge:
             raise ValueError("flight_state_timeout_s must be finite and positive")
 
         mapping_params = {key: get(key) for key in ("min_std_m", "max_std_m", "full_scale_ratio")}
+        self.variance_model = get("variance_model")
+        if self.variance_model not in ("learned_ratio", "mocap_mse_v1"):
+            raise ValueError("variance_model must be learned_ratio or mocap_mse_v1")
         self.apply_covariance = get("apply_covariance")
         self.inflate_only = get("inflate_only")
         self.mapping = None
-        if self.apply_covariance or any(v != -1.0 for v in mapping_params.values()):
+        if self.variance_model == "mocap_mse_v1":
+            variances_from_rms_cm((0.,0.,0.))  # Check installed table resources at startup.
+        elif self.apply_covariance or any(v != -1.0 for v in mapping_params.values()):
             if any(not math.isfinite(v) or v <= 0 for v in mapping_params.values()):
                 raise ValueError("set positive min_std_m, max_std_m and full_scale_ratio for mapping")
             self.mapping = NoiseMapping(normal_std_m=get("normal_std_m"), **mapping_params)
 
         estimator_params = ("target_s", "max_gap_s", "history_s", "block_s", "stable_blocks",
                             "training_s", "startup_delay_s")
-        self.estimator = Estimator(profile, self.state_path, **{p: get(p) for p in estimator_params})
+        self.estimator = Estimator(profile, self.state_path,
+                                   learn_baseline=self.variance_model == "learned_ratio",
+                                   **{p: get(p) for p in estimator_params})
         self.flight = None
         self.flight_seen = -math.inf
         self.last_diagnostic = -math.inf
@@ -186,8 +195,11 @@ class OdometryVarianceBridge:
         try:
             estimate = self.estimator.process(_sample(msg), flight)
             state = estimate.state
-            if estimate.ratio is not None and self.mapping is not None:
+            if self.variance_model == "mocap_mse_v1" and estimate.residual_rms_cm is not None:
+                suggested = variances_from_rms_cm(estimate.residual_rms_cm)
+            elif estimate.ratio is not None and self.mapping is not None:
                 suggested = self.mapping.variances(estimate.ratio)
+            if suggested is not None:
                 airborne_healthy = (flight is not None and flight.armed and
                                     not flight.landed and flight.healthy)
                 if self.apply_covariance and airborne_healthy:
@@ -217,11 +229,14 @@ class OdometryVarianceBridge:
         status.level = DiagnosticStatus.OK if ratio is not None and not detail else DiagnosticStatus.WARN
         status.message = state
         values = {
+            "variance_model": self.variance_model,
+            "residual_rms_cm_xyz": None if estimate is None else estimate.residual_rms_cm,
             "ratio_xyz": ratio,
             "baseline_rms_cm_xyz": baseline,
             "baseline_source": None if estimate is None else estimate.baseline_source,
             "accepted_blocks": None if estimate is None else estimate.accepted_blocks,
             "suggested_position_variance_m2_xyz": suggested,
+            "suggested_position_std_cm_xyz": None if suggested is None else [100*math.sqrt(v) for v in suggested],
             "covariance_applied": applied,
             "flight_state_fresh": self.flight is not None,
             "detail": detail,

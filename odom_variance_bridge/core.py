@@ -42,6 +42,7 @@ class Estimate:
     baseline_source: str
     state: str
     accepted_blocks: int
+    residual_rms_cm: tuple[float, float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,9 @@ class Estimator:
     """Keep one independent instance per input stream and flight-state feed."""
 
     def __init__(self, profile, state_path, *, target_s=.1, max_gap_s=.10, history_s=1.,
-                 block_s=1., stable_blocks=3, training_s=45., startup_delay_s=2.):
+                 block_s=1., stable_blocks=3, training_s=45., startup_delay_s=2., learn_baseline=True):
+        if type(learn_baseline) is not bool:
+            raise ValueError("learn_baseline must be a boolean")
         durations = (target_s, max_gap_s, history_s, block_s, training_s)
         if (not isinstance(profile, str) or not profile.strip()
                 or not all(math.isfinite(x) and x >= 1e-9 for x in durations)
@@ -132,6 +135,7 @@ class Estimator:
                 or startup_delay_s + block_s * stable_blocks > training_s):
             raise ValueError("invalid profile or window and calibration parameters")
         self._profile = profile
+        self._learn_baseline = learn_baseline
         self._path = Path(state_path).expanduser()
         (self._target, self._max_gap, self._history, self._block_length,
          self._training, self._startup_delay) = [round(x*1e9) for x in (*durations, startup_delay_s)]
@@ -157,6 +161,7 @@ class Estimator:
         self._block = []
         self._window_stable = False
         self._last_ratio = None
+        self._last_rms = None
 
     def _binding(self):
         return dict(version=1, profile=self._profile, frames=list(self._frames),
@@ -279,7 +284,7 @@ class Estimator:
 
     def _stable(self, time_ns):
         state = self._flight
-        return (state is not None and state.armed and not state.landed and state.stable and state.healthy
+        return (self._learn_baseline and state is not None and state.armed and not state.landed and state.stable and state.healthy
                 and not self._bad_flight and not self._candidate_done and not self._closed
                 and self._airborne_at is not None
                 and self._startup_delay <= time_ns-self._airborne_at <= self._training)
@@ -313,7 +318,8 @@ class Estimator:
 
     def _result(self, state, ratio=None):
         accepted = self._block_count if self._candidate_done and not self._blocks else len(self._blocks)
-        return Estimate(ratio, self._baseline, self._baseline_source, state, accepted)
+        return Estimate(ratio, self._baseline, self._baseline_source, state, accepted,
+                        self._last_rms if ratio is not None else None)
 
     def process(self, sample, flight):
         self.update_flight(flight)
@@ -328,13 +334,14 @@ class Estimator:
                 self.reset()
             old_frames = self._frames
             self._frames = frames
-            try:
-                self._storage = self._load_file()
-            except OSError:
-                self._frames = old_frames
-                raise
-            self._bound = True
-            self._select_baseline()
+            if self._learn_baseline:
+                try:
+                    self._storage = self._load_file()
+                except OSError:
+                    self._frames = old_frames
+                    raise
+                self._bound = True
+                self._select_baseline()
         if self._flight is not None and self._flight.armed and not self._flight.landed and self._airborne_at is None:
             self._airborne_at = sample.time_ns
         if self._previous is not None:
@@ -382,7 +389,7 @@ class Estimator:
             self._windows.popleft()
         if not self._windows or self._windows[0][0] > cutoff:
             return self._result("warming")
-        rms = (math.sqrt(sum((b-max(a,cutoff))*r[i]**2 for a,b,r in self._windows)/self._history)
-               for i in range(3))
-        self._last_ratio = tuple(value/base for value,base in zip(rms,self._baseline))
+        self._last_rms = tuple(math.sqrt(sum((b-max(a,cutoff))*r[i]**2 for a,b,r in self._windows)/self._history)
+                               for i in range(3))
+        self._last_ratio = tuple(value/base for value,base in zip(self._last_rms,self._baseline))
         return self._result("valid", self._last_ratio)

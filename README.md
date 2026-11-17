@@ -2,6 +2,45 @@
 
 把外部里程计同一消息里的位置增量和速度积分做比较，输出短时一致性系数。可选地把系数转换为位置观测方差，再将 `nav_msgs/Odometry` 转发给现有飞控桥接。面向 ROS 1 Noetic / Python 3.8+。
 
+## v0.2 的 2–20 cm 位置标准差配置
+
+`consistency_variance.launch` 启用 `mocap_mse_v1`，用原始位置/速度一致性 RMS 查绝对位置 MSE 表。表输入单位 mm，输出 `(X,Y,Z)` 方差单位 m²，范围 **0.0004–0.04 m²**。水平两轴共用水平每轴均方值，垂直独立。标准差为方差开平方，范围 **2–20 cm**。
+
+在下面的上位机编译步骤完成后启动，按实际系统填写话题名和 profile。输出话题需由原有 MAVROS/飞控桥接订阅并转发协方差。
+
+```bash
+roslaunch odom_variance_bridge consistency_variance.launch \
+  profile:=fastlio-airframe01 \
+  odom_in:=/fastlio/propagated_odom \
+  odom_out:=/odometry/with_variance
+```
+
+启动预设启用协方差写入和位置协方差缩放，保留姿态方差。需要已有的 `flight_state` 状态心跳和 `reset_in` 复位通知，接口见下文。空中状态新鲜且健康、完整 1 秒残差可用时更新方差。预热、断流、时间异常和状态过期时转发原消息，并在诊断中报告原因。`apply_covariance:=false` 可查看建议值。诊断同时输出原始 RMS、模型版本、方差和标准差。裸 `rosrun` 默认使用历史 `learned_ratio` 模式。
+
+飞控配置在 [px4_ev_position_2cm.params](config/px4_ev_position_2cm.params)。QGC 导入后核对 `EKF2_EV_NOISE_MD=0` 和 `EKF2_EVP_NOISE=0.02`。前者使用外部消息协方差，后者将位置标准差下限设为 0.02 m。该文件只包含这两项，20 cm 上限由上位机计算实现。[PX4 参数说明](https://docs.px4.io/v1.17/en/advanced_config/parameter_reference#EKF2_EV_NOISE_MD)
+
+这张表采用 63 个完整空中窗口、671 个雷达帧端点的对齐位置 MSE。正常点由其中 7 个中低速运动窗口确定，包含较高速及悬停的其余 56 个窗口参与两侧拟合。水平正常点 **5.821 mm → 2.290 cm**，垂直正常点 **5.488 mm → 2 cm**。水平、垂直分别按残差分组，在保持正常点的条件下做单调拟合，组间线性插值方差。`0 mm → 2 cm` 为工程端点，低残差区以方差线性连接至第一个实测节点。
+
+末两个实测节点的方差斜率继续外推到 0.04 m²。达到 20 cm 上限的残差为水平 **433.206 mm**、垂直 **306.546 mm**。这是单次动捕飞行的浅斜率外推，实测残差范围约 2.18–8.11 mm，高端需要更多数据验证。动捕时间已按帧序近似重建为 100 Hz。时间分段验证中水平曲线与固定正常方差相近，垂直略有改善。
+
+| 输入残差 RMS mm | 水平标准差 cm | 垂直标准差 cm |
+|---:|---:|---:|
+| 0 | 2.00 | 2.00 |
+| 10 | 2.94 | 3.09 |
+| 20 | 4.23 | 4.76 |
+| 50 | 6.76 | 7.89 |
+| 100 | 9.59 | 11.32 |
+
+```python
+from odom_variance_bridge.consistency_table import position_variances_m2
+
+# 输入是同一完整 1 秒内的水平/垂直 RMS，单位 mm。
+# 每帧位移残差先按实际时长折算为 100 ms。
+rx, ry, rz = position_variances_m2(horizontal_rms_mm=10., vertical_rms_mm=10.)
+```
+
+上游拥有真实雷达边界时，可以用这一接口处理逐雷达帧积分得到的 RMS。当前通用 ROS 1 节点按里程计时间戳切约 100 ms 窗口，无法仅从 Odometry 消息识别真实雷达更新事件。使用原始 RMS 的模式独立于三块在线基准学习，速度也不参与调整基准。
+
 ```text
 带真实线速度的里程计  →  odom_in  →  本节点  →  odom_out  →  现有飞控桥接
 定点、落地、故障状态  →  flight_state
@@ -71,7 +110,7 @@ ROS 的 Odometry 约定见[消息定义](https://github.com/ros/common_msgs/blob
 
 建议每套飞机、里程计算法和外参组合使用不同的 `~profile`，每个 `~state_path` 只运行一个写入者。候选和正式值存在同一个 JSON 中。默认状态文件在 `~/.local/state/odom_variance_bridge/`。更换传感器、外参或速度来源时更换 profile。新进程只能读到此前已落盘的信息，因此状态提供端应保持架次 ID 和故障历史，尤其在进程意外退出后。
 
-## 动捕水平与垂直固定表
+## 历史动捕水平与垂直固定表
 
 [当前水平 v5 表](odom_variance_bridge/calibration/mocap_horizontal_v5.csv)将动捕水平残差 **0.12 cm = 1.2 mm** 对应到假设的 **1 cm 标准差**。v3 曾把这一锚点放在零残差处，导致 1.2 mm 残差输出约 5.23 cm 标准差；v4 修正该对应关系。v5 保留这些节点，沿最后一段的方差倍率斜率外推到 **20 cm 标准差**再封顶。
 

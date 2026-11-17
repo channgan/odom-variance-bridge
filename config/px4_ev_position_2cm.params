@@ -1,0 +1,4 @@
+# MAV ID COMPONENT ID PARAM NAME VALUE TYPE
+# EKF2 uses incoming external-odometry position covariance with a 0.02 m std floor.
+1	1	EKF2_EV_NOISE_MD	0	6
+1	1	EKF2_EVP_NOISE	0.02	9

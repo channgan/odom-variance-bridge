@@ -12,8 +12,8 @@ from statistics import median
 from tempfile import NamedTemporaryFile
 
 
-COLD_RMS_CM = 1.0
-MIN_RMS_CM = 0.1
+COLD_RMS_CM = (0.12, 0.12, 0.02)
+MIN_RMS_CM = (0.10, 0.10, 0.02)
 
 
 @dataclass(frozen=True)
@@ -142,7 +142,7 @@ class Estimator:
         self._flight = None
         self._flight_id = None
         self._airborne_at = None
-        self._baseline = (COLD_RMS_CM,)*3
+        self._baseline = COLD_RMS_CM
         self._baseline_source = "default"
         self._bad_flight = False
         self._closed = False
@@ -177,7 +177,8 @@ class Estimator:
                 continue
             rms = row.get("rms_cm")
             if (isinstance(rms, list) and len(rms) == 3
-                    and all(isinstance(x, (int, float)) and math.isfinite(x) and x >= MIN_RMS_CM for x in rms)):
+                    and all(isinstance(value, (int, float)) and math.isfinite(value) and value >= floor
+                            for value, floor in zip(rms, MIN_RMS_CM))):
                 output[key] = row
         return output
 
@@ -213,7 +214,7 @@ class Estimator:
             self._baseline = tuple(prior["rms_cm"])
             self._baseline_source = "confirmed"
         else:
-            self._baseline = (COLD_RMS_CM,) * 3
+            self._baseline = COLD_RMS_CM
             self._baseline_source = "default"
         if ours:
             self._candidate_done = True
@@ -294,7 +295,8 @@ class Estimator:
         self._block.clear()
         if len(self._blocks) < self._block_count:
             return
-        measured = tuple(max(MIN_RMS_CM, median(axis)) for axis in zip(*self._blocks))
+        block_rms = zip(*self._blocks)
+        measured = tuple(max(floor, median(axis)) for floor, axis in zip(MIN_RMS_CM, block_rms))
         prior = self._storage.get("confirmed")
         if prior is not None:
             old = prior["rms_cm"]

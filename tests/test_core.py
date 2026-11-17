@@ -11,6 +11,7 @@ from odom_variance_bridge.core import Estimator, FlightState, NoiseMapping, Samp
 STEP_NS = 20_000_000
 IDENTITY = (0.0, 0.0, 0.0, 1.0)
 ZERO = (0.0, 0.0, 0.0)
+COLD_BASELINE_CM = (0.12, 0.12, 0.02)
 
 
 def flight(identifier="flight-one", *, armed=True, landed=False, stable=True, healthy=True):
@@ -56,7 +57,7 @@ class StreamingTests(unittest.TestCase):
                         motion=(0.0, 2.0, 0.0), velocity=(2.0, 0.0, 0.0),
                         orientation=yaw90)
         self.assertIsNone(points[0].ratio)
-        self.assert_vector(points[-1].baseline_cm, (1.0, 1.0, 1.0))
+        self.assert_vector(points[-1].baseline_cm, COLD_BASELINE_CM)
         self.assert_vector(points[-1].ratio, ZERO)
 
     def test_trapezoid_integrates_consecutive_irregular_samples(self):
@@ -81,11 +82,11 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(result.accepted_blocks, 0)
         self.assertFalse(self.path.exists())
 
-    def test_cold_start_uses_one_cm_anchor(self):
-        # With zero reported velocity, a .1 m/s position slope means exactly
-        # 1 cm of signed disagreement in each .1 s window.
-        points = stream(self.estimator(), flight(stable=False), motion=(.1, .1, .1))
-        self.assert_vector(points[-1].baseline_cm, (1.0, 1.0, 1.0))
+    def test_cold_start_uses_separate_horizontal_and_vertical_anchors(self):
+        # Without reported velocity, these slopes produce .12 cm horizontal
+        # and .02 cm vertical discrepancies in each .1 s window.
+        points = stream(self.estimator(), flight(stable=False), motion=(.012, .012, .002))
+        self.assert_vector(points[-1].baseline_cm, COLD_BASELINE_CM)
         self.assert_vector(points[-1].ratio, (1.0, 1.0, 1.0))
         self.assertEqual(points[-1].accepted_blocks, 0)
         self.assertFalse(self.path.exists())
@@ -96,7 +97,7 @@ class StreamingTests(unittest.TestCase):
         points = stream(estimator, flight(), stop=190, motion=motion)
         first = next(i for i, point in enumerate(points) if point.accepted_blocks == 3)
         self.assertGreaterEqual(first * STEP_NS, 3_000_000_000)
-        self.assert_vector(points[first - 1].baseline_cm, (1.0, 1.0, 1.0))
+        self.assert_vector(points[first - 1].baseline_cm, COLD_BASELINE_CM)
         horizontal = math.sqrt((.6 ** 2 + .8 ** 2) / 2)
         expected = (horizontal, horizontal, .3)
         self.assert_vector(points[-1].baseline_cm, expected)
@@ -107,6 +108,14 @@ class StreamingTests(unittest.TestCase):
         resumed = stream(restarted, flight(stable=False), start=190, stop=255, motion=motion)
         self.assert_vector(resumed[-1].baseline_cm, expected)
         self.assert_vector(resumed[-1].ratio, (.6 / horizontal, .8 / horizontal, 1.0))
+
+    def test_vertical_baseline_below_old_floor_survives_restart(self):
+        settings = dict(startup_delay_s=0.0)
+        points = stream(self.estimator(**settings), flight(), stop=190, motion=(.005, .005, .001))
+        self.assert_vector(points[-1].baseline_cm, (.10, .10, .02))
+        restarted = stream(self.estimator(**settings), flight(stable=False), start=190, stop=255)
+        self.assertEqual(restarted[-1].baseline_source, "pending")
+        self.assert_vector(restarted[-1].baseline_cm, (.10, .10, .02))
 
     def test_healthy_landing_confirms_baseline_for_next_flight_and_profile_mismatch_does_not_reuse(self):
         first = self.estimator(startup_delay_s=0.0)
@@ -120,7 +129,7 @@ class StreamingTests(unittest.TestCase):
 
         changed_profile = stream(self.estimator(profile="aircraft-b"),
                                  flight("other-flight", stable=False), motion=(.05, .05, .05))
-        self.assert_vector(changed_profile[-1].baseline_cm, (1.0, 1.0, 1.0))
+        self.assert_vector(changed_profile[-1].baseline_cm, COLD_BASELINE_CM)
 
     def test_fault_after_pending_write_preserves_old_confirmation(self):
         first = self.estimator(startup_delay_s=0.0)
@@ -148,7 +157,7 @@ class StreamingTests(unittest.TestCase):
         state = flight(stable=False)
         points = stream(estimator, state, stop=75, motion=(.1, .1, .1))
         self.assertIsNotNone(points[-1].ratio)
-        after_gap = stream(estimator, state, start=100, stop=151, motion=(.1, .1, .1))
+        after_gap = stream(estimator, state, start=100, stop=151, motion=(.012, .012, .002))
         self.assertIsNone(after_gap[0].ratio)
         self.assert_vector(after_gap[-1].ratio, (1.0, 1.0, 1.0))
         self.assertIsNone(estimator.process(sample(50), state).ratio)

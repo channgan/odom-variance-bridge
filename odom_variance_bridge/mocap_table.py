@@ -6,9 +6,11 @@ import math
 from pathlib import Path
 
 
-@lru_cache(maxsize=1)
-def _knots():
-    path = Path(__file__).with_name("calibration") / "mocap_horizontal_v1.csv"
+@lru_cache(maxsize=2)
+def _knots(version):
+    if version not in ("v1", "v2"):
+        raise ValueError("table version must be v1 or v2")
+    path = Path(__file__).with_name("calibration") / f"mocap_horizontal_{version}.csv"
     with path.open(encoding="utf-8", newline="") as table:
         return tuple(
             (float(row["horizontal_rms_mm"]), float(row["variance_multiplier"]))
@@ -16,11 +18,11 @@ def _knots():
         )
 
 
-def horizontal_variance_multiplier(horizontal_rms_mm: float) -> float:
-    """Interpolate v1 by the 1 s horizontal radar-frame residual RMS in mm."""
+def horizontal_variance_multiplier(horizontal_rms_mm: float, *, version: str = "v2") -> float:
+    """Interpolate the variance multiplier by 1 s horizontal residual RMS in mm."""
     if not math.isfinite(horizontal_rms_mm) or horizontal_rms_mm < 0:
         raise ValueError("horizontal residual RMS must be finite and nonnegative")
-    knots = _knots()
+    knots = _knots(version)
     if horizontal_rms_mm <= knots[0][0]:
         return knots[0][1]
     for (left_mm, left_multiplier), (right_mm, right_multiplier) in zip(knots, knots[1:]):

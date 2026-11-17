@@ -60,7 +60,7 @@ class OdometryVarianceBridge:
             apply_covariance=False, inflate_only=True,
             min_std_m=-1., max_std_m=-1., full_scale_ratio=-1., normal_std_m=.1,
             target_s=.1, max_gap_s=.1, history_s=1., block_s=1., stable_blocks=3,
-            training_s=45., startup_delay_s=2.,
+            training_s=45., startup_delay_s=2., baseline_mode="learned",
         )
 
         def get(name):
@@ -92,7 +92,7 @@ class OdometryVarianceBridge:
             self.mapping = NoiseMapping(normal_std_m=get("normal_std_m"), **mapping_params)
 
         estimator_params = ("target_s", "max_gap_s", "history_s", "block_s", "stable_blocks",
-                            "training_s", "startup_delay_s")
+                            "training_s", "startup_delay_s", "baseline_mode")
         self.estimator = Estimator(profile, self.state_path, **{p: get(p) for p in estimator_params})
         self.flight = None
         self.flight_seen = -math.inf
@@ -220,6 +220,7 @@ class OdometryVarianceBridge:
             "ratio_xyz": ratio,
             "baseline_rms_cm_xyz": baseline,
             "baseline_source": None if estimate is None else estimate.baseline_source,
+            "window_speed_mps": None if estimate is None else estimate.window_speed_mps,
             "accepted_blocks": None if estimate is None else estimate.accepted_blocks,
             "suggested_position_variance_m2_xyz": suggested,
             "covariance_applied": applied,

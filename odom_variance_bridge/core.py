@@ -14,6 +14,29 @@ from tempfile import NamedTemporaryFile
 
 COLD_RMS_CM = (0.12, 0.12, 0.02)
 MIN_RMS_CM = (0.10, 0.10, 0.02)
+MOCAP_SPEED_MODE = "mocap_speed_v1"
+# (median speed in m/s, horizontal and vertical median residual RMS in mm).
+# Small-aircraft mocap replay, timestamps reconstructed on a 100 Hz grid.
+_MOCAP_HOVER = (0.07523634258841286, 0.139820134111523, 0.07252823878840964)
+_MOCAP_MOVING = (1.2280646992812136, 1.6155954934248082, 0.10705304831756832)
+
+
+def mocap_baseline_mm(speed_mps: float) -> tuple[float, float]:
+    """Interpolate the horizontal and vertical reference RMS in mm.
+
+    Supply the median 3D speed in m/s from the same second as the residual.
+    Use the nearest measured endpoint outside the two representative speeds.
+    """
+    if not math.isfinite(speed_mps) or speed_mps < 0:
+        raise ValueError("speed must be finite and nonnegative")
+    low_speed, low_h, low_z = _MOCAP_HOVER
+    high_speed, high_h, high_z = _MOCAP_MOVING
+    if speed_mps <= low_speed:
+        return low_h, low_z
+    if speed_mps >= high_speed:
+        return high_h, high_z
+    fraction = (speed_mps - low_speed) / (high_speed - low_speed)
+    return low_h + fraction * (high_h-low_h), low_z + fraction * (high_z-low_z)
 
 
 @dataclass(frozen=True)
@@ -42,6 +65,7 @@ class Estimate:
     baseline_source: str
     state: str
     accepted_blocks: int
+    window_speed_mps: float | None = None
 
 
 @dataclass(frozen=True)
@@ -122,7 +146,10 @@ class Estimator:
     """Keep one independent instance per input stream and flight-state feed."""
 
     def __init__(self, profile, state_path, *, target_s=.1, max_gap_s=.10, history_s=1.,
-                 block_s=1., stable_blocks=3, training_s=45., startup_delay_s=2.):
+                 block_s=1., stable_blocks=3, training_s=45., startup_delay_s=2.,
+                 baseline_mode="learned"):
+        if baseline_mode not in ("learned", MOCAP_SPEED_MODE):
+            raise ValueError("baseline_mode must be learned or mocap_speed_v1")
         durations = (target_s, max_gap_s, history_s, block_s, training_s)
         if (not isinstance(profile, str) or not profile.strip()
                 or not all(math.isfinite(x) and x >= 1e-9 for x in durations)
@@ -132,6 +159,7 @@ class Estimator:
                 or startup_delay_s + block_s * stable_blocks > training_s):
             raise ValueError("invalid profile or window and calibration parameters")
         self._profile = profile
+        self._motion_baseline = baseline_mode == MOCAP_SPEED_MODE
         self._path = Path(state_path).expanduser()
         (self._target, self._max_gap, self._history, self._block_length,
          self._training, self._startup_delay) = [round(x*1e9) for x in (*durations, startup_delay_s)]
@@ -154,6 +182,9 @@ class Estimator:
         self._previous = self._anchor = None
         self._integral = [0.] * 3
         self._windows = deque()
+        self._window_speeds = deque()
+        self._last_speed = None
+        self._last_motion_baseline = None
         self._block = []
         self._window_stable = False
         self._last_ratio = None
@@ -279,7 +310,8 @@ class Estimator:
 
     def _stable(self, time_ns):
         state = self._flight
-        return (state is not None and state.armed and not state.landed and state.stable and state.healthy
+        return (not self._motion_baseline and state is not None and state.armed
+                and not state.landed and state.stable and state.healthy
                 and not self._bad_flight and not self._candidate_done and not self._closed
                 and self._airborne_at is not None
                 and self._startup_delay <= time_ns-self._airborne_at <= self._training)
@@ -312,6 +344,8 @@ class Estimator:
             self._baseline_source = "pending"
 
     def _result(self, state, ratio=None):
+        if self._motion_baseline:
+            return Estimate(ratio, self._last_motion_baseline, MOCAP_SPEED_MODE, state, 0, self._last_speed)
         accepted = self._block_count if self._candidate_done and not self._blocks else len(self._blocks)
         return Estimate(ratio, self._baseline, self._baseline_source, state, accepted)
 
@@ -328,13 +362,14 @@ class Estimator:
                 self.reset()
             old_frames = self._frames
             self._frames = frames
-            try:
-                self._storage = self._load_file()
-            except OSError:
-                self._frames = old_frames
-                raise
-            self._bound = True
-            self._select_baseline()
+            if not self._motion_baseline:
+                try:
+                    self._storage = self._load_file()
+                except OSError:
+                    self._frames = old_frames
+                    raise
+                self._bound = True
+                self._select_baseline()
         if self._flight is not None and self._flight.armed and not self._flight.landed and self._airborne_at is None:
             self._airborne_at = sample.time_ns
         if self._previous is not None:
@@ -369,6 +404,12 @@ class Estimator:
             self._reset_windows()
             return self._result("invalid_sample")
         window = (self._anchor.time_ns,sample.time_ns,residual)
+        if self._motion_baseline:
+            speed = math.hypot(*self._integral) / (elapsed/1e9)
+            if not math.isfinite(speed):
+                self._reset_windows()
+                return self._result("invalid_sample")
+            self._window_speeds.append(speed)
         self._windows.append(window)
         if self._window_stable:
             self._candidate(window)
@@ -380,9 +421,27 @@ class Estimator:
         cutoff = sample.time_ns-self._history
         while self._windows and self._windows[0][1] <= cutoff:
             self._windows.popleft()
+            if self._motion_baseline:
+                self._window_speeds.popleft()
         if not self._windows or self._windows[0][0] > cutoff:
             return self._result("warming")
-        rms = (math.sqrt(sum((b-max(a,cutoff))*r[i]**2 for a,b,r in self._windows)/self._history)
-               for i in range(3))
-        self._last_ratio = tuple(value/base for value,base in zip(rms,self._baseline))
+        rms = tuple(math.sqrt(sum((b-max(a,cutoff))*r[i]**2 for a,b,r in self._windows)/self._history)
+                    for i in range(3))
+        if self._motion_baseline:
+            # Pair each speed with the same clipped duration used by the RMS.
+            speed_weights = sorted((speed, b-max(a, cutoff))
+                                   for (a,b,_), speed in zip(self._windows, self._window_speeds))
+            elapsed_weight = 0
+            for speed, weight in speed_weights:
+                elapsed_weight += weight
+                if 2*elapsed_weight >= self._history:
+                    break
+            self._last_speed = speed
+            h_mm, z_mm = mocap_baseline_mm(speed)
+            h_cm, z_cm = h_mm/10, z_mm/10
+            self._last_motion_baseline = (h_cm, h_cm, z_cm)
+            horizontal = math.hypot(*rms[:2])/math.sqrt(2)
+            self._last_ratio = (horizontal/h_cm, horizontal/h_cm, rms[2]/z_cm)
+        else:
+            self._last_ratio = tuple(value/base for value,base in zip(rms,self._baseline))
         return self._result("valid", self._last_ratio)

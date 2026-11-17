@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="2">
   <name>odom_variance_bridge</name>
-  <version>0.3.0</version>
+  <version>0.3.1</version>
   <description>Odometry consistency and position observation variance bridge for ROS 1.</description>
   <maintainer email="channgan@users.noreply.github.com">odom_variance_bridge maintainers</maintainer>
   <license>Apache-2.0</license>

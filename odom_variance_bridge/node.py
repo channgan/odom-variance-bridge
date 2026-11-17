@@ -60,7 +60,7 @@ class OdometryVarianceBridge:
             profile="", state_path="", flight_state_timeout_s=1.5,
             apply_covariance=False, inflate_only=True,
             min_std_m=-1., max_std_m=-1., full_scale_ratio=-1., normal_std_m=.1,
-            target_s=.1, max_gap_s=.1, history_s=1., block_s=1., stable_blocks=3,
+            target_s=.1, max_gap_s=.1, history_s=1., block_s=1., stable_blocks=5,
             training_s=45., startup_delay_s=2.,
             variance_model="learned_ratio",
         )

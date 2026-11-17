@@ -43,6 +43,7 @@ class StreamingTests(unittest.TestCase):
         self.path = Path(stack.name) / "baseline.json"
 
     def estimator(self, profile="aircraft-a", **settings):
+        settings.setdefault("stable_blocks", 3)  # Historical configurable three-block contracts.
         return Estimator(profile, self.path, **settings)
 
     def assert_vector(self, actual, expected, places=8):
@@ -108,6 +109,21 @@ class StreamingTests(unittest.TestCase):
         resumed = stream(restarted, flight(stable=False), start=190, stop=255, motion=motion)
         self.assert_vector(resumed[-1].baseline_cm, expected)
         self.assert_vector(resumed[-1].ratio, (.6 / horizontal, .8 / horizontal, 1.0))
+
+    def test_default_five_blocks_switch_and_persist_only_at_fifth(self):
+        estimator = Estimator('five', self.path, startup_delay_s=0.)
+        points = stream(estimator, flight(), stop=201, motion=(.05, .05, .05))
+        self.assertEqual(points[-1].accepted_blocks, 4)
+        self.assert_vector(points[-1].baseline_cm, COLD_BASELINE_CM)
+        self.assertFalse(self.path.exists())
+        points = stream(estimator, flight(), start=201, stop=251, motion=(.05, .05, .05))
+        self.assertEqual(points[-1].accepted_blocks, 5)
+        self.assert_vector(points[-1].baseline_cm, (.5, .5, .5))
+        self.assert_vector(points[-1].ratio, (1., 1., 1.))
+        self.assertTrue(self.path.exists())
+        restarted = Estimator('five', self.path, startup_delay_s=0.)
+        loaded = stream(restarted, flight(stable=False), start=251, stop=311)
+        self.assert_vector(loaded[-1].baseline_cm, (.5, .5, .5))
 
     def test_vertical_baseline_below_old_floor_survives_restart(self):
         settings = dict(startup_delay_s=0.0)
@@ -177,9 +193,10 @@ class CovarianceTests(unittest.TestCase):
         params = {p.attrib['name']: p.attrib['value'] for p in launch.find('node').findall('param')}
         args = {p.attrib['name']: p.attrib.get('default') for p in launch.findall('arg')}
         self.assertEqual(params['variance_model'], 'learned_ratio')
+        self.assertEqual(params['stable_blocks'], '5')
         mapping = NoiseMapping(float(params['min_std_m']), float(params['max_std_m']),
                                float(args['full_scale_ratio']), float(params['normal_std_m']))
-        for actual, expected in zip(mapping.variances((0., 1., 3.)), (.0009, .01, .04)):
+        for actual, expected in zip(mapping.variances((0., 1., 3.)), (.0001, .01, .04)):
             self.assertAlmostEqual(actual, expected)
         self.assertEqual(COLD_BASELINE_CM, (1., 1., 1.))
 

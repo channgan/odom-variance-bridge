@@ -123,7 +123,7 @@ class Estimator:
     """Keep one independent instance per input stream and flight-state feed."""
 
     def __init__(self, profile, state_path, *, target_s=.1, max_gap_s=.10, history_s=1.,
-                 block_s=1., stable_blocks=3, training_s=45., startup_delay_s=2., learn_baseline=True):
+                 block_s=1., stable_blocks=5, training_s=45., startup_delay_s=2., learn_baseline=True):
         if type(learn_baseline) is not bool:
             raise ValueError("learn_baseline must be a boolean")
         durations = (target_s, max_gap_s, history_s, block_s, training_s)

@@ -192,8 +192,8 @@ class CovarianceTests(unittest.TestCase):
         launch = ET.parse(Path(__file__).parents[1] / 'launch/consistency_variance.launch').getroot()
         params = {p.attrib['name']: p.attrib['value'] for p in launch.find('node').findall('param')}
         args = {p.attrib['name']: p.attrib.get('default') for p in launch.findall('arg')}
-        self.assertEqual(params['variance_model'], 'learned_ratio')
-        self.assertEqual(params['stable_blocks'], '5')
+        self.assertEqual(params['variance_model'], 'fixed_ratio')
+        self.assertEqual(params['quality_covariance_guard'], 'false')
         mapping = NoiseMapping(float(params['min_std_m']), float(params['max_std_m']),
                                float(args['full_scale_ratio']), float(params['normal_std_m']))
         for actual, expected in zip(mapping.variances((0., 1., 3.)), (.0001, .01, .04)):

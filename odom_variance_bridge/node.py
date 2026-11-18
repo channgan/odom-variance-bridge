@@ -69,7 +69,7 @@ class OdometryVarianceBridge:
             warn_hold_s=.3, critical_hold_s=.2, recover_ratio=1.5,
             recover_abs_cm=1.5, recover_hold_s=2., max_update_gap_s=.2,
             warning_std_m=.10, critical_std_m=.20,
-            variance_model="learned_ratio",
+            variance_model="fixed_ratio", quality_covariance_guard=False,
         )
 
         def get(name):
@@ -93,8 +93,9 @@ class OdometryVarianceBridge:
 
         mapping_params = {key: get(key) for key in ("min_std_m", "max_std_m", "full_scale_ratio")}
         self.variance_model = get("variance_model")
-        if self.variance_model not in ("learned_ratio", "mocap_mse_v1"):
-            raise ValueError("variance_model must be learned_ratio or mocap_mse_v1")
+        if self.variance_model not in ("fixed_ratio", "learned_ratio", "mocap_mse_v1"):
+            raise ValueError("variance_model must be fixed_ratio, learned_ratio or mocap_mse_v1")
+        self.quality_covariance_guard = get("quality_covariance_guard")
         self.apply_covariance = get("apply_covariance")
         self.inflate_only = get("inflate_only")
         self.mapping = None
@@ -259,13 +260,14 @@ class OdometryVarianceBridge:
                 suggested = self.mapping.variances(estimate.ratio)
             quality = self._update_quality(estimate, fault=state in {
                 "invalid_sample", "duplicate_time", "sample_gap", "time_reversal", "frame_changed"})
-            target = guarded_variances(suggested, quality,
+            target = (guarded_variances(suggested, quality,
                                        warning_std_m=self.warning_std_m,
                                        critical_std_m=self.critical_std_m)
+                      if self.quality_covariance_guard else suggested)
             if target is not None:
                 airborne_healthy = (flight is not None and flight.armed and
                                     not flight.landed and flight.healthy)
-                guarded = quality.warning or quality.critical
+                guarded = self.quality_covariance_guard and (quality.warning or quality.critical)
                 if self.apply_covariance and (airborne_healthy or guarded):
                     adjusted = pose_covariance(msg.pose.covariance, target,
                                                inflate_only=self.inflate_only or guarded)
@@ -275,11 +277,12 @@ class OdometryVarianceBridge:
             state = "covariance_bypassed" if estimate is not None else "estimator_error"
             detail = str(exc)
             self._update_quality(fault=True)
-            # Mapping/storage failure still permits a conservative floor when
-            # the incoming covariance is valid. Never synthesize a new pose.
-            target = guarded_variances(None, self.quality_decision,
+            # The optional guard may inflate a valid incoming covariance on a
+            # failure. With it disabled, keep the original covariance unchanged.
+            target = (guarded_variances(None, self.quality_decision,
                                        warning_std_m=self.warning_std_m,
                                        critical_std_m=self.critical_std_m)
+                      if self.quality_covariance_guard else None)
             if self.apply_covariance and target is not None:
                 try:
                     msg.pose.covariance = list(pose_covariance(msg.pose.covariance, target))
@@ -309,11 +312,15 @@ class OdometryVarianceBridge:
         status.message = level + ": " + state
         values = {
             "variance_model": self.variance_model,
+            "baseline_learning_enabled": self.variance_model == "learned_ratio",
+            "quality_covariance_guard": self.quality_covariance_guard,
             "residual_rms_cm_xyz": None if estimate is None else estimate.residual_rms_cm,
             "ratio_xyz": ratio,
             "baseline_rms_cm_xyz": baseline,
-            "baseline_source": None if estimate is None else estimate.baseline_source,
-            "baseline_held": None if estimate is None else estimate.baseline_held,
+            "baseline_source": (None if estimate is None else "fixed"
+                                if self.variance_model == "fixed_ratio" else estimate.baseline_source),
+            "baseline_held": (None if estimate is None else
+                              self.variance_model == "learned_ratio" and estimate.baseline_held),
             "candidate_rejection": None if estimate is None else estimate.candidate_rejection,
             "candidate_rejections": None if estimate is None else estimate.candidate_rejections,
             "accepted_blocks": None if estimate is None else estimate.accepted_blocks,

@@ -39,11 +39,12 @@ class AdapterTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def node(self, **settings):
+    def node(self, *, legacy=True, **settings):
         parameters = {'~profile': 'test', '~state_path': str(Path(self.temp.name)/'state.json'),
                       '~min_std_m': .01, '~normal_std_m': .1, '~max_std_m': .2,
                       '~full_scale_ratio': 3., '~apply_covariance': True,
                       '~inflate_only': False, '~startup_delay_s': 0.,
+                      **({'~variance_model': 'learned_ratio', '~quality_covariance_guard': True} if legacy else {}),
                       **{'~'+k: v for k, v in settings.items()}}
         with patch.object(rospy, 'get_param', side_effect=lambda k, v: parameters.get(k, v)), \
              patch.object(rospy, 'resolve_name', side_effect=lambda name: '/'+name), \
@@ -82,6 +83,55 @@ class AdapterTests(unittest.TestCase):
         for tick in range(start, stop):
             output = self.send(node, tick, **kw)
         return output
+
+    def test_default_is_fixed_reference_without_covariance_guard(self):
+        node = self.node(legacy=False)
+        self.assertEqual(node.variance_model, 'fixed_ratio')
+        self.assertFalse(node.estimator._learn_baseline)
+        self.assertFalse(node.quality_covariance_guard)
+        output, _, values = self.stream(node)
+        self.assertEqual(values['baseline_source'], 'fixed')
+        self.assertEqual(values['baseline_rms_cm_xyz'], [1., 1., 1.])
+        self.assertAlmostEqual(output.pose.covariance[0], .055**2)
+        self.assertFalse(Path(node.state_path).exists())
+
+    def test_fixed_alarm_is_diagnostic_only_without_global_floor(self):
+        node = self.node(legacy=False)
+        output, status, values = self.stream(node, motion=.35)
+        self.assertEqual(status.level, 2)
+        self.assertEqual(values['quality_level'], 'error')
+        self.assertAlmostEqual(output.pose.covariance[0], .2**2)
+        self.assertAlmostEqual(output.pose.covariance[14], .01**2)
+        self.assertFalse(values['quality_covariance_guard'])
+
+    def test_fixed_reset_warmup_and_unhealthy_keep_incoming_covariance(self):
+        node = self.node(legacy=False)
+        self.stream(node)
+        node._on_reset(Empty())
+        output, status, values = self.send(node, 100, variance=.0036)
+        self.assertEqual(status.level, 2)
+        self.assertFalse(values['covariance_applied'])
+        self.assertIsNone(values['guarded_position_std_cm_xyz'])
+        self.assertAlmostEqual(output.pose.covariance[0], .0036)
+        # Once a complete RMS exists, an old diagnostic latch does not raise
+        # the mapping above its fixed-reference value.
+        output, _, values = self.stream(node, 101, 165)
+        self.assertEqual(values['quality_level'], 'degraded')
+        self.assertTrue(values['covariance_applied'])
+        self.assertAlmostEqual(output.pose.covariance[0], .055**2)
+        self.flight(node, healthy=False)
+        output, _, values = self.send(node, 165, variance=.0036, heartbeat=False)
+        self.assertFalse(values['covariance_applied'])
+        self.assertAlmostEqual(output.pose.covariance[0], .0036)
+
+    def test_fixed_covariance_error_does_not_enable_guard(self):
+        node = self.node(legacy=False)
+        self.stream(node)
+        output, status, values = self.send(node, 100, variance=-1.)
+        self.assertEqual(status.level, 2)
+        self.assertFalse(values['covariance_applied'])
+        self.assertIsNone(values['guarded_position_std_cm_xyz'])
+        self.assertEqual(output.pose.covariance[0], -1.)
 
     def test_normal_mapping_and_shadow(self):
         node = self.node()

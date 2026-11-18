@@ -2,7 +2,29 @@
 
 把外部里程计同一消息里的位置增量和速度积分做比较，输出短时一致性系数。可选地把系数转换为位置观测方差，再将 `nav_msgs/Odometry` 转发给现有飞控桥接。面向 ROS 1 Noetic / Python 3.8+。
 
-## v0.4.0 当前配置：5 块学习 + 持续预警
+## v0.4.1 当前配置：固定 1 cm 残差基准
+
+当前默认及 `consistency_variance.launch` 使用 `variance_model=fixed_ratio`，**不在线学习、不读取历史基准、不写入候选文件**。三轴残差基准始终为 **1 cm = 10 mm**；最近完整 1 秒的一致性残差 RMS 除以它得到系数。正常系数 1 对应 **10 cm 标准差**，标准差下限仍为 **1 cm**、映射上限为 **20 cm**。这些“cm”分别描述残差和输出标准差，不能混为同一个量。
+
+| 单轴残差 RMS | 系数 k | 输出标准差 |
+|---:|---:|---:|
+| 0 mm | 0 | 1 cm |
+| 1 mm | 0.1 | 1.9 cm |
+| 2 mm | 0.2 | 2.8 cm |
+| 5 mm | 0.5 | 5.5 cm |
+| 10 mm | 1 | 10 cm |
+| 20 mm | 2 | 15 cm |
+| ≥30 mm | ≥3 | 20 cm |
+
+本版默认 `quality_covariance_guard=false`：预警仅更新诊断，不再额外把三轴标准差保底抬到 10/20 cm。健康、已解锁且在空中、有完整有效 RMS 时按固定映射写入位置方差。预热、无效数据或飞行状态不健康/过期时保留原协方差；时戳倒退、断流仍断开积分，重新积累窗口。输出标准差是经验调权刻度，不等于测得的定位误差。
+
+诊断新增/明确 `baseline_learning_enabled=false`、`baseline_source=fixed`、`quality_covariance_guard=false`。旧基准文件保留在磁盘但不使用，无需删除。显式选择 `learned_ratio` 仍可使用旧实验算法；同时设 `quality_covariance_guard=true` 才启用 v0.4.0 的报警协方差保底。
+
+怪象定点首飞在 v0.4.0 学到的水平/垂直基准为 1.303/2.931 mm，把同样残差的系数相对固定 10 mm 分母放大约 7.67/3.41 倍；部分 20 cm 平台另由报警保底产生。这是尺度与策略变化，不能据此判断飞机实际漂移了 20 cm。
+
+启动接口及参数文件不变，更新后用 `consistency_variance.launch` 即采用上述固定版本。以下 v0.4.0 及更早版本保留作历史说明，与当前默认冲突时以本节为准。
+
+## 历史 v0.4.0：5 块学习 + 持续预警
 
 正常标准差仍为 **10 cm**，下限 **1 cm**，上限 **20 cm**。`consistency_variance.launch` 使用 `learned_ratio`；无有效历史时三轴残差基准均为 1 cm。最近完整 1 秒的残差 RMS 除以基准得到 k，按下表映射标准差，再平方得到 m²。
 
@@ -58,7 +80,7 @@ roslaunch odom_variance_bridge consistency_variance.launch \
   odom_out:=/odometry/with_variance
 ```
 
-启动预设启用协方差写入和位置协方差缩放，保留姿态方差。需要已有的 `flight_state` 状态心跳和 `reset_in` 复位通知，接口见下文。空中状态新鲜且健康、完整 1 秒残差可用时更新方差。预热、断流、时间异常和状态过期时转发原消息，并在诊断中报告原因。`apply_covariance:=false` 可查看建议值。诊断同时输出原始 RMS、模型版本、方差和标准差。裸 `rosrun` 默认使用历史 `learned_ratio` 模式。
+启动预设启用协方差写入和位置协方差缩放，保留姿态方差。需要已有的 `flight_state` 状态心跳和 `reset_in` 复位通知，接口见下文。空中状态新鲜且健康、完整 1 秒残差可用时更新方差。预热、断流、时间异常和状态过期时转发原消息，并在诊断中报告原因。`apply_covariance:=false` 可查看建议值。诊断同时输出原始 RMS、模型版本、方差和标准差。此段描述历史行为；当前裸 `rosrun` 默认使用 `fixed_ratio` 模式。
 
 飞控配置在 [px4_ev_position_2cm.params](config/px4_ev_position_2cm.params)。QGC 导入后核对 `EKF2_EV_NOISE_MD=0` 和 `EKF2_EVP_NOISE=0.02`。前者使用外部消息协方差，后者将位置标准差下限设为 0.02 m。该文件只包含这两项，20 cm 上限由上位机计算实现。[PX4 参数说明](https://docs.px4.io/v1.17/en/advanced_config/parameter_reference#EKF2_EV_NOISE_MD)
 

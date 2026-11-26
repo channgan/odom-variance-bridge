@@ -252,3 +252,37 @@ RMS 是同一个里程计的位置与速度之间的一致性指标。位置与�
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+## ROS2 发布与离线日志共用 fixed_ratio 内核
+
+每条连续里程计流各创建一个 `PositionConsistency`。输入是测量时间戳（ns）、定位重置计数、同一原点的位置（m）与速度（m/s）。`update_world` 接受世界系速度；`update_body` 接受机体系速度和机体到世界的四元数（wxyz）。C++ 和 Python 接口都返回同一个结果类型的三个字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `residual_cm` | 最近完成窗口的位置增量减速度梯形积分，有符号，归一到 100 ms，单位 cm |
+| `residual_rms_cm` | 最近 1 s 的逐轴残差 RMS，按时间加权，单位 cm |
+| `position_variance_m2` | 使用 fixed_ratio 从上述 RMS 映射得到的逐轴位置方差，单位 m² |
+
+三个向量均按输入世界坐标系的 XYZ 排列。新窗口完成前沿用上一结果。第一次约 100 ms 后有残差，覆盖 1 s 后有 RMS 和方差。预热时缺失字段为 C++ 的 std::nullopt 或 Python 的 None。时间跳变、断流和定位重置会重新预热。
+
+C++ 包含 `<odom_variance_bridge/position_consistency.hpp>`，使用 `lio_output::PositionConsistency`。Python 示例对一条日志流持续调用同一实例：
+
+```python
+from odom_consistency import PositionConsistency
+
+model = PositionConsistency()
+for sample in samples:
+    result = model.update_body(sample.timestamp_ns, sample.reset_counter,
+                               sample.position_m, sample.q_wxyz, sample.velocity_body_m_s)
+    if result.residual_rms_cm is not None:
+        analyze(result.residual_rms_cm)
+```
+
+算法的唯一 C++ 实现在 `include/odom_variance_bridge/position_consistency.hpp`，`bindings/` 将该实现暴露给 Python。日志端可以只取残差。ROS2 工作空间构建 LIO 时同时构建插件；独立日志工程可安装 Eigen3、Python 开发头文件、NumPy、pybind11 后执行：
+
+```bash
+cmake -S bindings -B build/bindings
+cmake --build build/bindings
+export PYTHONPATH="$PWD/build/bindings${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+两个部署使用同一 Git 提交，修改后重建各自的二进制。仓库中原有的 ROS1 Python 节点仍使用它的 ROS1 实现。

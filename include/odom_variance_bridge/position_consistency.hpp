@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <stdexcept>
 #include <Eigen/Geometry>
 
 namespace lio_output {
@@ -12,11 +13,21 @@ namespace lio_output {
 class PositionConsistency {
  public:
   using Vector = Eigen::Vector3d;
+  static constexpr double default_residual_limit_cm = 50.0;
   struct Result {
     std::optional<Vector> residual_cm;           // Latest completed 100 ms window, signed.
     std::optional<Vector> residual_rms_cm;       // Available after 1 s of continuous windows.
     std::optional<Vector> position_variance_m2;
+
+    bool exceeds_residual_limit(double limit_cm = default_residual_limit_cm) const {
+      if (!std::isfinite(limit_cm) || limit_cm <= 0.0)
+        throw std::invalid_argument("residual limit must be finite and positive");
+      return residual_cm && residual_cm->cwiseAbs().maxCoeff() > limit_cm;
+    }
   };
+
+  // End time of the current residual window (valid when residual_cm is set).
+  int64_t residual_stamp_ns() const { return anchor_; }
 
   Result update_body(int64_t stamp, int reset, const Vector& position,
                      const Eigen::Vector4d& q_wxyz, const Vector& body_velocity) {

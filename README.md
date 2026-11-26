@@ -285,4 +285,6 @@ cmake --build build/bindings
 export PYTHONPATH="$PWD/build/bindings${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
+实时和日志复算均可调用 `result.exceeds_residual_limit()` 检查最近完成窗口。任一轴的绝对残差严格大于默认的 50 cm 时返回真，恰好 50 cm 或尚无完整窗口时返回假。可传入其他正的有限门限（cm）。结果在两次窗口更新之间保持；按窗口记录事件时，用 C++ 的 `model.residual_stamp_ns()` 或 Python 的 `model.residual_stamp_ns` 与当前样本纳秒时间比较。降落动作和飞控模式确认由调用方负责。
+
 两个部署使用同一 Git 提交，修改后重建各自的二进制。仓库中原有的 ROS1 Python 节点仍使用它的 ROS1 实现。

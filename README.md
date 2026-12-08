@@ -2,6 +2,8 @@
 
 把外部里程计同一消息里的位置增量和速度积分做比较，输出短时一致性系数。可选地把系数转换为位置观测方差，再将 `nav_msgs/Odometry` 转发给现有飞控桥接。独立桥接节点面向 ROS 1 Noetic / Python 3.8+。ROS 2 发布端可直接复用本仓库的 C++ 残差内核。
 
+[上位机读取残差与发布质量](#上位机里程计发布节点怎样读取结果) · [飞控固件接口与保护参数](#飞控固件需要支持的功能) · [ROS 1 节点使用说明](https://github.com/channgan/odom-variance-bridge/blob/main/README.md)
+
 ## 飞控固件需要支持的功能
 
 上位机判定里程计是否失效，并在原有里程计消息中逐帧填写 `quality`。飞控负责处理观测和选择保护动作。同一接口适用于各机型。
@@ -223,7 +225,7 @@ catkin_make
 source devel/setup.bash
 ```
 
-私有仓库需要上位机上的 GitHub 账号或 SSH 密钥有读取权限。已配置 SSH 时，可把克隆 URL 换成 `git@github.com:channgan/odom-variance-bridge.git`。
+此仓库已公开，可直接使用上面的 HTTPS 地址克隆。
 
 首次接入先检查系数和消息是否正常转发：
 

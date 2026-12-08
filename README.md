@@ -28,7 +28,7 @@ void fill_quality(lio_output::FlightResidualMonitor& monitor,
 
 - 使用采样时间 `header.stamp`、世界系位置 `pose.pose.position`、机体到世界的姿态和机体系速度 `twist.twist.linear`。位置与速度须属于同一物理点。已转换成同一世界坐标系的速度可直接传给 `monitor.update_world()`。
 - `gate_valid` 表示飞控状态新鲜有效且 Kill 未接通，`airborne_armed` 表示已解锁并在空中。实际测量校正传 `measurement_corrected=true`，纯预测传 `false`。校正标志及重置计数来自估计器。坐标系、数据源或门控切换时，在下一帧前调用 `monitor.interrupt()`。
-- 每帧发布当前质量，未知为 `0`，确认健康为 `1`，持续故障为 `-1`。在空中连续至少两个窗口的三维残差均严格大于 8 cm、实际覆盖至少 200 ms 时确认故障。恢复要求连续健康窗口覆盖至少 200 ms 且窗内采样均有测量校正。若在低频校正之间插入高频预测帧，含预测的窗口仍可触发故障，但不能用来确认健康或恢复。
+- 配套飞控使用默认 `EKF2_EV_QMIN=0`。故障前保持原有逐帧质量输出：未知为 `0`，经完整测量校正的连续健康窗口确认后为 `1`。在空中连续至少两个窗口的三维残差均严格大于 8 cm、实际覆盖至少 200 ms 时确认故障。本监控实例随后每帧都发 `-1`，包括残差恢复正常、落地、定位重置或数据中断后的有效帧。监控器按实例锁存故障，重新启动发布节点会创建新实例。
 - 遍历 `monitor.completed_windows()` 可读取每个实际窗口的 `start_ns`、`end_ns` 和 `residual_m`。飞控收到负质量后如何拒绝观测、告警或切模，见[通用飞控接口](https://github.com/channgan/odom-variance-bridge/blob/ros2-fixed-ratio-cpp/README.md#飞控固件需要支持的功能)。
 
 ## v0.4.1 当前配置：固定 1 cm 残差基准

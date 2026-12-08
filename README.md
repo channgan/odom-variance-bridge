@@ -2,6 +2,8 @@
 
 把外部里程计同一消息里的位置增量和速度积分做比较，输出短时一致性系数。可选地把系数转换为位置观测方差，再将 `nav_msgs/Odometry` 转发给现有飞控桥接。面向 ROS 1 Noetic / Python 3.8+。
 
+ROS 2 / C++ 接入使用 `ros2-fixed-ratio-cpp` 分支。[上位机读取残差与发布质量](https://github.com/channgan/odom-variance-bridge/blob/ros2-fixed-ratio-cpp/README.md#上位机里程计发布节点怎样读取结果) · [飞控固件接口与保护参数](https://github.com/channgan/odom-variance-bridge/blob/ros2-fixed-ratio-cpp/README.md#飞控固件需要支持的功能)
+
 ## v0.4.1 当前配置：固定 1 cm 残差基准
 
 当前默认及 `consistency_variance.launch` 使用 `variance_model=fixed_ratio`，**不在线学习、不读取历史基准、不写入候选文件**。三轴残差基准始终为 **1 cm = 10 mm**；最近完整 1 秒的一致性残差 RMS 除以它得到系数。正常系数 1 对应 **10 cm 标准差**，标准差下限仍为 **1 cm**、映射上限为 **20 cm**。这些“cm”分别描述残差和输出标准差，不能混为同一个量。
@@ -126,7 +128,7 @@ catkin_make
 source devel/setup.bash
 ```
 
-私有仓库需要上位机上的 GitHub 账号或 SSH 密钥有读取权限。已配置 SSH 时，可把克隆 URL 换成 `git@github.com:channgan/odom-variance-bridge.git`。
+此仓库已公开，可直接使用上面的 HTTPS 地址克隆。
 
 首次接入先检查系数和消息是否正常转发：
 

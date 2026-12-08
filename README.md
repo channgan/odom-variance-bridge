@@ -27,6 +27,78 @@
 
 飞控还须持续提供带时间戳的解锁、落地和实际 Kill 状态。上位机收到新鲜状态，确认已解锁、在空中且 Kill 未接通，才累计故障窗口。配套 DDS 接口分别为 `/fmu/out/vehicle_status_v1` 的 `arming_state`、`/fmu/out/vehicle_land_detected` 的 `landed` 和 `/fmu/out/actuator_armed` 的 `kill`。最后一项取 Commander 已生效的状态。
 
+## 上位机里程计发布节点怎样读取结果
+
+本库在 C++ 发布节点内逐帧计算。每条独立的里程计流保存一个 `lio_output::FlightResidualMonitor` 实例，生命周期与发布节点一致。在已有节点中准备好本帧要发给飞控的观测后，调用监控器，读取 `quality()`，再发布同一帧。即使本帧没有完成新窗口，也要填写质量字段。接入只需 C++17、Eigen3，以及本库的 `include/` 头文件目录。
+
+新项目可以在工程根目录检出包含该接口的分支。已有工作空间则使用其锁定的子模块版本。
+
+```bash
+git clone --branch ros2-fixed-ratio-cpp https://github.com/channgan/odom-variance-bridge.git third_party/odom-variance-bridge
+```
+
+在已创建里程计发布目标的 CMake 配置中加入下列依赖，将 `my_odometry_publisher` 替换成实际目标名。示例还使用 ROS 2 消息包 `nav_msgs`、`px4_msgs` 和 `rclcpp`。
+
+```cmake
+find_package(Eigen3 REQUIRED)
+target_compile_features(my_odometry_publisher PRIVATE cxx_std_17)
+target_include_directories(my_odometry_publisher PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/odom-variance-bridge/include")
+target_link_libraries(my_odometry_publisher Eigen3::Eigen)
+```
+
+### 从里程计读入什么
+
+| 输入 | 取值方法 |
+|---|---|
+| 测量时间 | 取 `nav_msgs::msg::Odometry.header.stamp` 的采样时间，换算成纳秒。直接接 PX4 消息时，`timestamp_sample` 是微秒，传给监控器前乘 1000。 |
+| 位置、姿态、速度 | `pose.pose.position` 用米，表达在 `header.frame_id`。`twist.twist.linear` 用 m/s，按 ROS 约定表达在 `child_frame_id`。将 `pose.pose.orientation` 按 **w、x、y、z** 顺序传给 `update_body()`，由库把机体系速度旋到位置坐标系。若上游已有同一固定坐标系的速度，直接调用 `update_world()`。 |
+| 原点与重置 | 位置和速度须属于同一时刻、同一物理点。若发布给飞控的是飞控 IMU 原点的观测，先用安装外参完成位置和速度的杆臂补偿，再送检测。重定位、原点重建等事件应更新 `reset_counter`，使用与本帧飞控消息一致的值。 |
+| 是否有测量校正 | 从定位估计器读出本帧是否真正完成测量校正，例如激光配准成功。纯 IMU 预测传 `false`。`nav_msgs/Odometry` 本身没有校正标志和重置计数，这两项由发布端从估计器传入。 |
+
+示例用 ROS 2 标准里程计读取机体系速度。调用者先填好 `out` 的时间、位姿、速度、坐标系和重置计数。`gate_valid` 表示飞控状态有效、足够新且 Kill 未接通，`airborne_armed` 表示已解锁且在空中。坐标系、数据源或飞行门控发生切换时，发布节点在处理下一帧前调用 `monitor.interrupt()`，打断旧窗口并保留已确认故障。[ROS 2 Odometry 字段定义](https://github.com/ros2/common_interfaces/blob/humble/nav_msgs/msg/Odometry.msg)
+
+```cpp
+#include <odom_variance_bridge/position_consistency.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <px4_msgs/msg/vehicle_odometry.hpp>
+#include <rclcpp/time.hpp>
+
+void fill_odometry_quality(lio_output::FlightResidualMonitor& monitor,
+                           const nav_msgs::msg::Odometry& odom,
+                           bool gate_valid, bool airborne_armed, bool lidar_corrected,
+                           px4_msgs::msg::VehicleOdometry& out)
+{
+    if (gate_valid) {
+        const auto& p = odom.pose.pose.position;
+        const auto& q = odom.pose.pose.orientation;
+        const auto& v = odom.twist.twist.linear;
+        monitor.update_body(rclcpp::Time(odom.header.stamp).nanoseconds(),
+                            out.reset_counter, {p.x, p.y, p.z}, {q.w, q.x, q.y, q.z},
+                            {v.x, v.y, v.z}, airborne_armed, lidar_corrected);
+    } else {
+        monitor.interrupt();
+    }
+    out.quality = monitor.quality();
+}
+```
+
+在已有发布回调中调用 `fill_odometry_quality(...)`，然后发布 `out` 到 `/fmu/in/vehicle_visual_odometry`。使用 MAVLink 的发布端同样把 `monitor.quality()` 写到当前 `ODOMETRY.quality`。若只订阅普通 `nav_msgs/Odometry`，该消息不含 `quality` 字段。
+
+### 如何读数和核验
+
+- **每一帧的质量**读取 `monitor.quality()`。启动为 `0`（未知）。空中连续至少两个有效窗口、每窗三维残差严格大于 0.080 m 且实际合计至少 0.200 s 时返回 `-1`。恢复为 `1` 须有至少两个首尾相接、全部采样经过测量校正的健康窗口，每窗残差不超过 0.080 m，实际合计至少 0.200 s。预测帧可以作为故障证据，不能单独作为恢复证据。
+- **每个新窗口的残差**在更新后遍历 `monitor.completed_windows()`。每项的 `start_ns`、`end_ns` 是实际采样端点，`residual_m` 是位置增量减去速度梯形积分的三维向量，`residual_m.norm()` 是用于判定的米值。每帧可能完成零、一或两个窗口。名义窗口为 100 ms，若最近端点落在上一帧，质量在本帧能确认时更新。需要记录状态跃迁时读取 `monitor.transition_window()`。
+
+在已接入的 ROS 2 系统中，可分别打开终端查看发布出去的质量和实际窗口向量。多机系统加本机的话题前缀。第一条读 PX4 里程计消息，第二条使用配套发布节点提供的诊断话题。
+
+```bash
+ros2 topic echo /fmu/in/vehicle_visual_odometry --field quality --qos-reliability best_effort
+ros2 topic echo /lio/residual_window_m --qos-reliability best_effort
+```
+
+同场飞控 ULog 中可按时间核对 `vehicle_visual_odometry.quality`、`failsafe_flags.external_odometry_failed` 和 `vehicle_status.nav_state`，分别确认飞控收到了什么、何时识别故障、最终切到了什么模式。
+
 ## v0.4.1 当前配置：固定 1 cm 残差基准
 
 当前默认及 `consistency_variance.launch` 使用 `variance_model=fixed_ratio`，**不在线学习、不读取历史基准、不写入候选文件**。三轴残差基准始终为 **1 cm = 10 mm**；最近完整 1 秒的一致性残差 RMS 除以它得到系数。正常系数 1 对应 **10 cm 标准差**，标准差下限仍为 **1 cm**、映射上限为 **20 cm**。这些“cm”分别描述残差和输出标准差，不能混为同一个量。

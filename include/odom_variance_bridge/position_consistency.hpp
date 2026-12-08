@@ -158,7 +158,7 @@ class FlightResidualMonitor {
   bool failed() const { return quality_ == -1; }
   const std::optional<Measurement>& transition_window() const { return transition_window_; }
 
-  // A gap or eligibility change breaks evidence; recovery needs healthy windows.
+  // Interrupt pending evidence while keeping a reported fault latched.
   void interrupt() {
     kernel_ = PositionConsistency{};
     grid_ns_ = streak_start_ns_ = last_prediction_ns_ = 0;
@@ -246,6 +246,7 @@ class FlightResidualMonitor {
   }
 
   void observe(const Measurement& window, bool observed) {
+    if (failed()) return;  // Keep reporting failure for this monitor instance.
     const bool high = window.residual_m.norm() > .080;
     const int8_t desired = high ? -1 : 1;
     if (desired == quality_ || (high && !allow_trigger_) || (!high && !observed)) {

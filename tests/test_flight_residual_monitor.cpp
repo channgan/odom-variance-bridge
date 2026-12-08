@@ -77,7 +77,7 @@ void nearest_grid_and_two_windows_in_one_frame() {
   CHECK(monitor.transition_window()->end_ns == stamp(299));
 }
 
-void interrupt_and_recovery() {
+void fault_stays_latched() {
   FlightResidualMonitor m;
   sample(m, 0, 0, false);
   sample(m, 100, 0, false);
@@ -98,12 +98,16 @@ void interrupt_and_recovery() {
   sample(m, 810, 1.1, false);
   sample(m, 910, 1.1, false);
   CHECK(m.failed());
-  sample(m, 1110, 1.1, false);  // Missing window restarts recovery evidence.
+  sample(m, 1110, 1.1, false);  // Gap while landed.
   sample(m, 1210, 1.1, false);
   CHECK(m.failed());
   sample(m, 1310, 1.1, false);
-  CHECK(m.quality() == 1);
-  CHECK(m.transition_window()->end_ns == stamp(1310));
+  CHECK(m.quality() == -1 && !m.transition_window());
+  for (int t = 1410; t <= 4410; t += 100) {
+    sample(m, t, 0., true, 1);  // A new origin and continuous corrected data.
+    CHECK(m.quality() == -1 && !m.transition_window());
+    if (t > 1410) CHECK(m.completed_windows().size() == 1);
+  }
 }
 
 void bad_samples_and_reference_changes() {
@@ -147,10 +151,15 @@ void predictions_can_reveal_faults_but_cannot_confirm_health() {
   feed(1000, .2, true);
   CHECK(m.failed());
   feed(1100, .2, true);
-  CHECK(m.quality() == 1);
+  CHECK(m.quality() == -1 && !m.transition_window());
+}
 
+void nearest_corrected_endpoint_confirms_initial_health() {
+  FlightResidualMonitor m;
+  auto feed = [&](int ms, double x, bool observed) {
+    return m.update_world(stamp(ms), 0, Vector(x, 0, 0), Vector::Zero(), true, observed);
+  };
   // A later prediction can confirm which *earlier* corrected endpoint was nearest.
-  m.interrupt();
   for (int t : {2000, 2110, 2200, 2299}) feed(t, .2, true);
   CHECK(m.quality() == 1);
   m.interrupt();
@@ -180,8 +189,9 @@ int main() {
   actual_residual_and_duration();
   strict_threshold_and_vector_norm();
   nearest_grid_and_two_windows_in_one_frame();
-  interrupt_and_recovery();
+  fault_stays_latched();
   bad_samples_and_reference_changes();
   predictions_can_reveal_faults_but_cannot_confirm_health();
+  nearest_corrected_endpoint_confirms_initial_health();
   rotate_each_body_sample_before_integrating();
 }

@@ -14,7 +14,7 @@
 | `0` 质量未知 | 仍按 EKF2 的质量门槛及融合检查处理，保留已上报的故障。断流按定位超时处理，也不能作为恢复依据。 |
 | 正值，已确认恢复 | 清除显式故障。观测仍须通过 EKF2 的质量门槛和融合检查。定位条件满足后可由飞手重新选择定点。 |
 
-固件须把带符号的 `quality` 原值传到估计器和故障处理逻辑。ROS 2 接入使用 `/fmu/in/vehicle_visual_odometry`，MAVLink 接入使用 `ODOMETRY.quality`。本模块确认健康时发 `1`，因此配套固件的 `EKF2_EV_QMIN` 取 `0` 或 `1`。故障时逐帧发送 `-1`，无需改写飞控参数。[MAVLink ODOMETRY 消息定义](https://mavlink.io/en/messages/common.html#ODOMETRY)
+固件须把带符号的 `quality` 原值传到估计器和故障处理逻辑。ROS 2 接入使用 `/fmu/in/vehicle_visual_odometry`，MAVLink 接入使用 `ODOMETRY.quality`。配套固件保持默认 `EKF2_EV_QMIN=0` 即可。上位机故障前照常发，触发后每帧发 `-1`。飞控能处理后续正质量以清除故障，本版发布端的同一实例不会自动发送这样的恢复帧。[MAVLink ODOMETRY 消息定义](https://mavlink.io/en/messages/common.html#ODOMETRY)
 
 配套 PX4 固件用 `COM_EXT_ODOM_ACT` 配置多旋翼的响应。
 
@@ -89,7 +89,7 @@ void fill_odometry_quality(lio_output::FlightResidualMonitor& monitor,
 
 ### 如何读数和核验
 
-- **每一帧的质量**读取 `monitor.quality()`。启动为 `0`（未知）。空中连续至少两个有效窗口、每窗三维残差严格大于 0.080 m 且实际合计至少 0.200 s 时返回 `-1`。恢复为 `1` 须有至少两个首尾相接、全部采样经过测量校正的健康窗口，每窗残差不超过 0.080 m，实际合计至少 0.200 s。预测帧可以作为故障证据，不能单独作为恢复证据。
+- **每一帧的质量**读取 `monitor.quality()`。故障前沿用原有质量：启动为 `0`（未知），至少两个首尾相接的健康窗口实际覆盖 0.200 s 且窗内均有测量校正时为 `1`。空中连续至少两个有效窗口、每窗三维残差严格大于 0.080 m 且实际合计至少 0.200 s 时返回 `-1`。故障在本监控实例内锁存，之后即使残差正常、落地、定位重置或数据中断，调用者对每个发布帧都读取并发送 `-1`。预测帧仍可作为触发证据，窗内的预测帧不能用于初次确认健康。重新启动发布节点会创建新实例。
 - **每个新窗口的残差**在更新后遍历 `monitor.completed_windows()`。每项的 `start_ns`、`end_ns` 是实际采样端点，`residual_m` 是位置增量减去速度梯形积分的三维向量，`residual_m.norm()` 是用于判定的米值。每帧可能完成零、一或两个窗口。名义窗口为 100 ms，若最近端点落在上一帧，质量在本帧能确认时更新。需要记录状态跃迁时读取 `monitor.transition_window()`。
 
 在已接入的 ROS 2 系统中，可分别打开终端查看发布出去的质量和实际窗口向量。多机系统加本机的话题前缀。第一条读 PX4 里程计消息，第二条使用配套发布节点提供的诊断话题。

@@ -1,6 +1,31 @@
-# Odom Variance Bridge · ROS 1
+# Odom Variance Bridge
 
-把外部里程计同一消息里的位置增量和速度积分做比较，输出短时一致性系数。可选地把系数转换为位置观测方差，再将 `nav_msgs/Odometry` 转发给现有飞控桥接。面向 ROS 1 Noetic / Python 3.8+。
+把外部里程计同一消息里的位置增量和速度积分做比较，输出短时一致性系数。可选地把系数转换为位置观测方差，再将 `nav_msgs/Odometry` 转发给现有飞控桥接。独立桥接节点面向 ROS 1 Noetic / Python 3.8+。ROS 2 发布端可直接复用本仓库的 C++ 残差内核。
+
+## 飞控固件需要支持的功能
+
+上位机判定里程计是否失效，并在原有里程计消息中逐帧填写 `quality`。飞控负责处理观测和选择保护动作。同一接口适用于各机型。
+
+| 收到的 `quality` | 飞控应怎样处理 |
+|---|---|
+| `-1` 已确认失效 | EKF2 从首帧起拒绝该观测，即使 `EKF2_EV_QMIN=0` 也要拒绝。Commander 锁存已上报的故障。 |
+| `0` 质量未知 | 仍按 EKF2 的质量门槛及融合检查处理，保留已上报的故障。断流按定位超时处理，也不能作为恢复依据。 |
+| 正值，已确认恢复 | 清除显式故障。观测仍须通过 EKF2 的质量门槛和融合检查。定位条件满足后可由飞手重新选择定点。 |
+
+固件须把带符号的 `quality` 原值传到估计器和故障处理逻辑。ROS 2 接入使用 `/fmu/in/vehicle_visual_odometry`，MAVLink 接入使用 `ODOMETRY.quality`。本模块确认健康时发 `1`，因此配套固件的 `EKF2_EV_QMIN` 取 `0` 或 `1`。故障时逐帧发送 `-1`，无需改写飞控参数。[MAVLink ODOMETRY 消息定义](https://mavlink.io/en/messages/common.html#ODOMETRY)
+
+配套 PX4 固件用 `COM_EXT_ODOM_ACT` 配置多旋翼的响应。
+
+| 参数值 | 动作 |
+|---|---|
+| `0`（默认） | 关闭这项专用保护动作，EKF2 仍拒绝失效观测，原有定位丢失保护继续生效。 |
+| `1` | 仅报告专用告警，原有定位丢失保护继续生效。 |
+| `2` | 手动输入有效时切定高（`ALTCTL`），飞手接管水平运动。手动输入不可用时进入受控下降（`DESCEND`）。 |
+| `3` | 直接进入受控下降（`DESCEND`），退出水平定点控制。 |
+
+`2` 和 `3` 的切模条件是多旋翼已经解锁、当前模式依赖失效的外部水平定位，且没有已在融合的健康独立水平定位源。有独立定位接管时可以继续定点。上位机只上报质量，切模由飞控仲裁。
+
+飞控还须持续提供带时间戳的解锁、落地和实际 Kill 状态。上位机收到新鲜状态，确认已解锁、在空中且 Kill 未接通，才累计故障窗口。配套 DDS 接口分别为 `/fmu/out/vehicle_status_v1` 的 `arming_state`、`/fmu/out/vehicle_land_detected` 的 `landed` 和 `/fmu/out/actuator_armed` 的 `kill`。最后一项取 Commander 已生效的状态。
 
 ## v0.4.1 当前配置：固定 1 cm 残差基准
 
@@ -285,6 +310,6 @@ cmake --build build/bindings
 export PYTHONPATH="$PWD/build/bindings${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
-实时和日志复算均可调用 `result.exceeds_residual_limit()` 检查最近完成窗口。任一轴的绝对残差严格大于默认的 50 cm 时返回真，恰好 50 cm 或尚无完整窗口时返回假。可传入其他正的有限门限（cm）。结果在两次窗口更新之间保持；按窗口记录事件时，用 C++ 的 `model.residual_stamp_ns()` 或 Python 的 `model.residual_stamp_ns` 与当前样本纳秒时间比较。降落动作和飞控模式确认由调用方负责。
+实时和日志复算均可调用 `result.exceeds_residual_limit()` 检查最近完成窗口。任一轴的绝对残差严格大于默认的 50 cm 时返回真，恰好 50 cm 或尚无完整窗口时返回假。可传入其他正的有限门限（cm）。结果在两次窗口更新之间保持；按窗口记录事件时，用 C++ 的 `model.residual_stamp_ns()` 或 Python 的 `model.residual_stamp_ns` 与当前样本纳秒时间比较。该逐轴检查供既有诊断使用。接入里程计质量保护时，飞控动作见[飞控固件需要支持的功能](#飞控固件需要支持的功能)。
 
 两个部署使用同一 Git 提交，修改后重建各自的二进制。仓库中原有的 ROS1 Python 节点仍使用它的 ROS1 实现。

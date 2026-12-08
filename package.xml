@@ -6,6 +6,7 @@
   <maintainer email="channgan@users.noreply.github.com">odom_variance_bridge maintainers</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>catkin</buildtool_depend>
+  <depend>eigen</depend>
   <depend>rospy</depend>
   <depend>nav_msgs</depend>
   <depend>std_msgs</depend>

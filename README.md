@@ -2,7 +2,34 @@
 
 把外部里程计同一消息里的位置增量和速度积分做比较，输出短时一致性系数。可选地把系数转换为位置观测方差，再将 `nav_msgs/Odometry` 转发给现有飞控桥接。面向 ROS 1 Noetic / Python 3.8+。
 
-ROS 2 / C++ 接入使用 `ros2-fixed-ratio-cpp` 分支。[上位机读取残差与发布质量](https://github.com/channgan/odom-variance-bridge/blob/ros2-fixed-ratio-cpp/README.md#上位机里程计发布节点怎样读取结果) · [飞控固件接口与保护参数](https://github.com/channgan/odom-variance-bridge/blob/ros2-fixed-ratio-cpp/README.md#飞控固件需要支持的功能)
+| 接入版本 | 使用入口 |
+|---|---|
+| ROS 1 Noetic · `main` | [读取残差并发布质量](#ros-1-读取残差并发布质量) |
+| ROS 2 Humble · `ros2-fixed-ratio-cpp` | [读取残差并发布质量](https://github.com/channgan/odom-variance-bridge/blob/ros2-fixed-ratio-cpp/README.md#上位机里程计发布节点怎样读取结果) |
+
+## ROS 1 读取残差并发布质量
+
+本分支提供 catkin 可导出的 C++17 头文件，使用与 ROS 2 相同的 `FlightResidualMonitor`。将包克隆到已有 catkin 工作空间的 `src/`，构建并加载 `devel/setup.bash`。在发布节点的包中声明对 `odom_variance_bridge` 的依赖，并在 CMake 的 `find_package(catkin REQUIRED COMPONENTS ...)` 中加入该包，给发布目标启用 `cxx_std_17` 和 `${catkin_INCLUDE_DIRS}`。
+
+普通 `nav_msgs/Odometry` 和协方差转发话题均没有 `quality` 字段。使用 MAVLink 的发布端可在构造原有 `ODOMETRY` 消息时调用以下代码，然后用 MAVLink 2 编码并发送这条消息。每条流保留一个监控器，传入已经填好位姿、速度及重置计数的 `out`。
+
+```cpp
+#include <mavlink/v2.0/common/mavlink.h>
+#include <odom_variance_bridge/ros1_odometry_quality.hpp>
+
+void fill_quality(lio_output::FlightResidualMonitor& monitor,
+                  const nav_msgs::Odometry& odom, bool gate_valid,
+                  bool airborne_armed, bool measurement_corrected, mavlink_odometry_t& out)
+{
+    out.quality = odom_variance_bridge::read_odometry_quality(
+        monitor, odom, out.reset_counter, gate_valid, airborne_armed, measurement_corrected);
+}
+```
+
+- 使用采样时间 `header.stamp`、世界系位置 `pose.pose.position`、机体到世界的姿态和机体系速度 `twist.twist.linear`。位置与速度须属于同一物理点。已转换成同一世界坐标系的速度可直接传给 `monitor.update_world()`。
+- `gate_valid` 表示飞控状态新鲜有效且 Kill 未接通，`airborne_armed` 表示已解锁并在空中。实际测量校正传 `measurement_corrected=true`，纯预测传 `false`。校正标志及重置计数来自估计器。坐标系、数据源或门控切换时，在下一帧前调用 `monitor.interrupt()`。
+- 每帧发布当前质量，未知为 `0`，确认健康为 `1`，持续故障为 `-1`。在空中连续至少两个窗口的三维残差均严格大于 8 cm、实际覆盖至少 200 ms 时确认故障。恢复要求连续健康窗口覆盖至少 200 ms 且窗内采样均有测量校正。若在低频校正之间插入高频预测帧，含预测的窗口仍可触发故障，但不能用来确认健康或恢复。
+- 遍历 `monitor.completed_windows()` 可读取每个实际窗口的 `start_ns`、`end_ns` 和 `residual_m`。飞控收到负质量后如何拒绝观测、告警或切模，见[通用飞控接口](https://github.com/channgan/odom-variance-bridge/blob/ros2-fixed-ratio-cpp/README.md#飞控固件需要支持的功能)。
 
 ## v0.4.1 当前配置：固定 1 cm 残差基准
 

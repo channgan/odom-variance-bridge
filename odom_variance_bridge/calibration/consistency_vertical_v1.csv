@@ -1,8 +1,0 @@
-residual_rms_mm,variance_m2,source
-0.0,0.0004,engineering_floor
-3.3458483000795667,0.0004,measured_mse_below_reference
-4.562099088691511,0.0004,measured_mse_below_reference
-5.487761222634772,0.0004,measured_mse_moving_reference
-6.038804094516891,0.00043148358501735,measured_mse_above_reference
-7.851286348157999,0.0006701372520408371,measured_mse_above_reference
-306.54637516823055,0.04,extrapolated_cap

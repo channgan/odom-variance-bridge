@@ -1,6 +1,0 @@
-horizontal_rms_mm,block_count,position_error_mse_m2,variance_multiplier,node_source
-1.200000,0,,0.010000,assumed_floor
-3.669037,23,0.000390119,0.817017,measured_mse
-4.767058,23,0.000477492,1.000000,measured_mse
-5.946629,22,0.000633953,1.327672,measured_mse
-15.566616705046513,0,,4.000000,extrapolated_cap

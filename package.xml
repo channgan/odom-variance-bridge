@@ -2,13 +2,10 @@
 <package format="2">
   <name>odom_variance_bridge</name>
   <version>0.4.1</version>
-  <description>Odometry consistency and position observation variance bridge for ROS 1.</description>
+  <description>Position and velocity consistency fault detection for ROS 1.</description>
   <maintainer email="channgan@users.noreply.github.com">odom_variance_bridge maintainers</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>catkin</buildtool_depend>
   <depend>eigen</depend>
-  <depend>rospy</depend>
   <depend>nav_msgs</depend>
-  <depend>std_msgs</depend>
-  <depend>diagnostic_msgs</depend>
 </package>

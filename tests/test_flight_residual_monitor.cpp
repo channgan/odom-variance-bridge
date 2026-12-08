@@ -69,6 +69,10 @@ void nearest_grid_and_two_windows_in_one_frame() {
   CHECK(!monitor.failed());
   const auto last = sample(monitor, 401, .30).completed_window;
   CHECK(monitor.failed() && last->end_ns == stamp(401));
+  const auto& windows = monitor.completed_windows();
+  CHECK(windows.size() == 2);
+  CHECK(windows.begin()->start_ns == stamp(200) && windows.begin()->end_ns == stamp(299));
+  CHECK((windows.begin()+1)->start_ns == stamp(299) && (windows.begin()+1)->end_ns == stamp(401));
   CHECK(monitor.transition_window()->start_ns == stamp(200));
   CHECK(monitor.transition_window()->end_ns == stamp(299));
 }
@@ -125,6 +129,37 @@ void bad_samples_and_reference_changes() {
   CHECK(m.failed());
 }
 
+void predictions_can_reveal_faults_but_cannot_confirm_health() {
+  FlightResidualMonitor m;
+  auto feed = [&](int ms, double x, bool observed) {
+    return m.update_world(stamp(ms), 0, Vector(x, 0, 0), Vector::Zero(), true, observed);
+  };
+  for (int t : {0, 100, 200}) feed(t, 0., false);
+  CHECK(m.quality() == 0);
+  feed(300, .1, false);
+  feed(400, .2, false);
+  CHECK(m.failed());
+  for (int t : {500, 600, 700}) feed(t, .2, false);
+  CHECK(m.failed());
+  feed(800, .2, true);
+  feed(850, .2, false);  // Correct endpoints alone cannot certify this window.
+  feed(900, .2, true);
+  feed(1000, .2, true);
+  CHECK(m.failed());
+  feed(1100, .2, true);
+  CHECK(m.quality() == 1);
+
+  // A later prediction can confirm which *earlier* corrected endpoint was nearest.
+  m.interrupt();
+  for (int t : {2000, 2110, 2200, 2299}) feed(t, .2, true);
+  CHECK(m.quality() == 1);
+  m.interrupt();
+  for (int t : {3000, 3100, 3199, 3299}) feed(t, .2, true);
+  CHECK(m.quality() == 0); // 3199 is the chosen endpoint, only 199 ms covered.
+  feed(3310, .2, false);
+  CHECK(m.quality() == 1 && m.transition_window()->end_ns == stamp(3299));
+}
+
 void rotate_each_body_sample_before_integrating() {
   FlightResidualMonitor m;
   const Vector v0(1.1, -.8, .3), acceleration(-.2, .5, 1.2);
@@ -147,5 +182,6 @@ int main() {
   nearest_grid_and_two_windows_in_one_frame();
   interrupt_and_recovery();
   bad_samples_and_reference_changes();
+  predictions_can_reveal_faults_but_cannot_confirm_health();
   rotate_each_body_sample_before_integrating();
 }

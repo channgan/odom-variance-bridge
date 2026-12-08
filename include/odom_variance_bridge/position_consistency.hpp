@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -143,6 +144,16 @@ class FlightResidualMonitor {
   using Result = PositionConsistency::Result;
   using Measurement = PositionConsistency::Measurement;
 
+  // At most two grid targets can be crossed between valid samples (gap <= 150 ms).
+  struct CompletedWindows {
+    std::array<Measurement, 2> windows{};
+    size_t count = 0;
+    auto begin() const { return windows.begin(); }
+    auto end() const { return begin() + count; }
+    size_t size() const { return count; }
+  };
+
+  const CompletedWindows& completed_windows() const { return completed_; }
   int8_t quality() const { return quality_; }
   bool failed() const { return quality_ == -1; }
   const std::optional<Measurement>& transition_window() const { return transition_window_; }
@@ -150,23 +161,25 @@ class FlightResidualMonitor {
   // A gap or eligibility change breaks evidence; recovery needs healthy windows.
   void interrupt() {
     kernel_ = PositionConsistency{};
-    grid_ns_ = streak_start_ns_ = 0;
+    grid_ns_ = streak_start_ns_ = last_prediction_ns_ = 0;
+    completed_.count = 0;
     if (!failed()) quality_ = 0;
     transition_window_.reset();
   }
 
   Result update_body(int64_t stamp, int reset, const Vector& position,
                      const Eigen::Vector4d& q_wxyz, const Vector& body_velocity,
-                     bool allow_trigger = true) {
+                     bool allow_trigger = true, bool sample_observed = true) {
     const auto velocity = PositionConsistency::rotate_velocity(q_wxyz, body_velocity);
-    if (velocity) return update_world(stamp, reset, position, *velocity, allow_trigger);
+    if (velocity) return update_world(stamp, reset, position, *velocity, allow_trigger, sample_observed);
     interrupt();
     return {};
   }
 
   Result update_world(int64_t stamp, int reset, const Vector& position, const Vector& velocity,
-                      bool allow_trigger = true) {
+                      bool allow_trigger = true, bool sample_observed = true) {
     transition_window_.reset();
+    completed_.count = 0;
     kernel_.result_.completed_window.reset();
     if (stamp <= 0 || !position.allFinite() || !velocity.allFinite()) {
       interrupt();
@@ -175,10 +188,7 @@ class FlightResidualMonitor {
     const int64_t previous = kernel_.previous_;
     if (!previous || stamp <= previous || stamp - previous > max_window_ns ||
         reset != kernel_.reset_ || allow_trigger != allow_trigger_) {
-      interrupt();
-      kernel_.seed(stamp, reset, position, velocity);
-      allow_trigger_ = allow_trigger;
-      grid_ns_ = stamp;
+      restart(stamp, reset, position, velocity, allow_trigger, sample_observed);
       return {};
     }
 
@@ -198,16 +208,21 @@ class FlightResidualMonitor {
       }
       kernel_.finish();
       if (kernel_.result_.completed_window) {
-        observe(*kernel_.result_.completed_window);
+        const auto& window = *kernel_.result_.completed_window;
+        completed_.windows[completed_.count++] = window;
+        // The current sample may only confirm a previous endpoint. In that case
+        // its measurement provenance belongs to the following window.
+        const bool observed = last_prediction_ns_ < window.start_ns
+            && (sample_observed || stamp > window.end_ns);
+        observe(window, observed);
       } else {
         // Non-finite derived values also interrupt the evidence.
-        interrupt();
-        kernel_.seed(stamp, reset, position, velocity);
-        grid_ns_ = stamp;
+        restart(stamp, reset, position, velocity, allow_trigger, sample_observed);
         return {};
       }
     }
     if (kernel_.previous_ != stamp) kernel_.append(stamp, position, velocity);
+    if (!sample_observed) last_prediction_ns_ = stamp;
     return kernel_.result_;
   }
 
@@ -215,15 +230,25 @@ class FlightResidualMonitor {
   static constexpr int64_t target_ns = PositionConsistency::target_ns;
   static constexpr int64_t max_window_ns = target_ns * 3 / 2;
   PositionConsistency kernel_;
-  int64_t grid_ns_ = 0, streak_start_ns_ = 0;
+  int64_t grid_ns_ = 0, streak_start_ns_ = 0, last_prediction_ns_ = 0;
   int8_t quality_ = 0, streak_target_ = 0;
   bool allow_trigger_ = false;
   std::optional<Measurement> transition_window_;
+  CompletedWindows completed_;
 
-  void observe(const Measurement& window) {
+  void restart(int64_t stamp, int reset, const Vector& position, const Vector& velocity,
+               bool allow_trigger, bool sample_observed) {
+    interrupt();
+    kernel_.seed(stamp, reset, position, velocity);
+    grid_ns_ = stamp;
+    allow_trigger_ = allow_trigger;
+    if (!sample_observed) last_prediction_ns_ = stamp;
+  }
+
+  void observe(const Measurement& window, bool observed) {
     const bool high = window.residual_m.norm() > .080;
     const int8_t desired = high ? -1 : 1;
-    if (desired == quality_ || (high && !allow_trigger_)) {
+    if (desired == quality_ || (high && !allow_trigger_) || (!high && !observed)) {
       streak_start_ns_ = 0;
       return;
     }

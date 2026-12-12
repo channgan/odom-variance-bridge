@@ -1,5 +1,11 @@
 # 里程计一致性检测与位置方差估计 · ROS 2
 
+| 使用场景 | 对应版本 |
+| --- | --- |
+| ROS 2 里程计发布端 | [ros2 分支](https://github.com/channgan/odom-variance-bridge/tree/ros2)（默认） |
+| ROS 1 里程计发布端 | [ros1 分支](https://github.com/channgan/odom-variance-bridge/tree/ros1) |
+| 复现 ROS 1 Noetic 的独立转发节点和 `consistency_variance.launch` | [v0.4.1 兼容版 · 固定提交 05e26e6](https://github.com/channgan/odom-variance-bridge/tree/05e26e6fe83ee93bc142b5a23ff92c367ffbfb08) |
+
 本库供上位机的里程计发布节点调用。输入同一时刻、同一物理点的位置和速度，把窗口内的位置增量减去速度积分，得到三维残差。发布端一次更新可以读取两个结果。
 
 | 结果 | 用途 | 发布端怎样使用 |
